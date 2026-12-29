@@ -45,6 +45,7 @@ Reference: docs/protocol/inbox_outbox.md
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -52,7 +53,7 @@ import re
 import secrets
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from _oacp_constants import is_agent_dir, utc_now_iso
 
@@ -99,6 +100,30 @@ def generate_message_id(sender: str) -> str:
     compact_ts = now.strftime("%Y%m%d%H%M%S")
     rand4 = secrets.token_hex(2)
     return f"msg-{compact_ts}-{sender}-{rand4}"
+
+
+def unused_message_id(project_dir: Path, sender: str) -> str:
+    """A message ID that *sender* has not given to another message.
+
+    The random part is short, and a receiver holds the second message of an ID
+    as a copy. Only messages of the same second can clash, so it reads no others.
+    It looks into the inboxes too: the copy in the outbox may be missing.
+    """
+    from message_verify import read_message_bounded
+
+    folders = [
+        project_dir / "agents" / sender / "outbox",
+        *project_dir.glob("agents/*/inbox"), *project_dir.glob("agents/*/inbox/archive"),
+    ]
+    while True:
+        message_id = generate_message_id(sender)
+        since, recent = message_id.split("-")[1], b""
+        for path in (path for folder in folders for path in folder.glob("*.yaml")):
+            if path.name[:len(since)] >= since:
+                with contextlib.suppress(OSError):
+                    recent += read_message_bounded(path)
+        if message_id.encode() not in recent:
+            return message_id
 
 
 def generate_conversation_id(sender: str) -> str:
@@ -240,18 +265,18 @@ def resolve_body(
         if body_file == "-":
             if sys.stdin.isatty():
                 raise ValueError("--body-file - specified but stdin is a terminal (no piped input)")
-            return sys.stdin.read()
+            return sys.stdin.read().lstrip("\ufeff")
         path = Path(body_file)
         if not path.is_file():
             raise ValueError(f"body file not found: {body_file}")
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8-sig")
 
     if inline is not None:
         return inline
 
     # Check for piped stdin as last resort
     if not sys.stdin.isatty():
-        return sys.stdin.read()
+        return sys.stdin.read().lstrip("\ufeff")  # PowerShell can put a BOM first
 
     raise ValueError(
         "no message body provided — use --body, --body-file, or pipe to stdin"
@@ -261,7 +286,11 @@ def resolve_body(
 def find_parent_message(
     project_dir: Path, sender: str, parent_id: str
 ) -> Optional[Dict[str, str]]:
-    """Search sender's inbox and outbox for a message with the given ID.
+    """Search sender's inbox, its archive and outbox for the given message ID.
+
+    A processed message sits in ``inbox/archive/``, so answering one there is
+    the normal case. Archives only grow; a file is verified and parsed only
+    when its bytes contain the ID.
 
     Returns dict with 'conversation_id' if found, else None.
 
@@ -286,15 +315,19 @@ def find_parent_message(
         project=project_dir.name,
         oacp_dir=str(project_dir.parent.parent),
     )
-    for subdir in ("inbox", "outbox"):
+    needle = parent_id.encode("utf-8", "surrogateescape")
+    for subdir in ("inbox", "inbox/archive", "outbox"):
         search_dir = project_dir / "agents" / sender / subdir
         if not search_dir.is_dir():
             continue
         for yaml_file in search_dir.glob("*.yaml"):
             try:
-                if subdir == "inbox":
+                if not yaml_file.is_file():
+                    continue  # reading a named pipe would not end
+                if subdir != "outbox":
                     read = read_verified_inbox_message(
-                        yaml_file, context, _parse
+                        yaml_file, context, _parse,
+                        containing=needle if subdir == "inbox/archive" else b"",
                     )
                     if read["held"] or read["data"] is None:
                         continue
@@ -367,13 +400,49 @@ _YAML_RESERVED_WORDS = frozenset({
     "true", "false", "yes", "no", "on", "off", "null", "~",
     "True", "False", "Yes", "No", "On", "Off", "Null", "NULL",
     "TRUE", "FALSE", "YES", "NO", "ON", "OFF",
+    "y", "Y", "n", "N",  # booleans to some YAML 1.1 readers, though not to PyYAML
 })
 
+# What somebody typed freely stays text only if no YAML reader can take it for a
+# number, a date or a merge key.
+_FREE_TEXT_FIELDS = frozenset({"subject", "body", "context_keys"})
+_PLAIN_TEXT_RE = re.compile(r"[A-Za-z][^\t]*")
 
-def _yaml_escape_scalar(value: str) -> str:
+
+# What a plain or block scalar cannot carry: YAML readers take some of these for
+# line breaks, which would let quoted text add fields of its own to a message,
+# and refuse the rest.
+_UNPRINTABLE_RE = re.compile(
+    "[^\\t\\n\\x20-\\x7e\\xa0-\\u2027\\u202a-\\ud7ff\\ue000-\\ufefe\\uff00-\\ufffd"
+    "\\U00010000-\\U0010ffff]"
+)
+
+
+def _yaml_quoted(value: str) -> str:
+    """*value* as one double-quoted line that reads back as the same text."""
+    text = json.dumps(value, ensure_ascii=False)
+    return _UNPRINTABLE_RE.sub(lambda match: f"\\u{ord(match.group()):04x}", text)
+
+
+def _fits_block(value: str) -> bool:
+    """True when a `|` block reads back as *value* (but for final newlines)."""
+    if _UNPRINTABLE_RE.search(value):
+        return False
+    # The first line with text sets the indentation of the whole block.
+    first = next((line for line in value.split("\n") if line.strip(" ")), "")
+    return bool(first) and not first.startswith((" ", "\t")) and not any(
+        line and not line.strip(" ") for line in value.split(first, 1)[0].split("\n")
+    )
+
+
+def _yaml_escape_scalar(value: str, *, free: bool = False) -> str:
     """Quote a scalar value if it contains YAML-special characters."""
     if not value:
         return '""'
+    if "\t" in value or (free and not _PLAIN_TEXT_RE.fullmatch(value)):
+        return _yaml_quoted(value)
+    if _UNPRINTABLE_RE.search(value) or value[0] in "!=~\t" or value.startswith("..."):
+        return _yaml_quoted(value)
     # Newlines in scalar fields must be escaped
     if "\n" in value:
         escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
@@ -423,17 +492,72 @@ def render_yaml(data: Dict[str, Any]) -> str:
         if isinstance(value, list):
             items = ", ".join(_yaml_escape_scalar(str(v)) for v in value)
             lines.append(f"{key}: [{items}]")
-        elif key in BLOCK_SCALAR_FIELDS and isinstance(value, str) and "\n" in value:
+        elif (
+            key in BLOCK_SCALAR_FIELDS and isinstance(value, str) and "\n" in value
+            and _fits_block(value)
+        ):
             # Block scalar for multi-line content
             lines.append(f"{key}: |")
             for content_line in value.split("\n"):
                 lines.append(f"  {content_line}")
         else:
             str_value = str(value) if value is not None else ""
-            lines.append(f"{key}: {_yaml_escape_scalar(str_value)}")
+            free = key in _FREE_TEXT_FIELDS
+            lines.append(f"{key}: {_yaml_escape_scalar(str_value, free=free)}")
 
     # Trailing newline
     return "\n".join(lines) + "\n"
+
+
+def _check_reads_back(message: Dict[str, Any], rendered: str) -> None:
+    """Refuse to sign or send YAML that says something else than *message*.
+
+    The recipient acts on what the file parses to, under the sender's name.
+    """
+    from validate_message import MessageValidationError, _load_message
+
+    for key, value in message.items():
+        try:  # half a surrogate pair is how Python passes on a byte that is no text
+            "".join(map(str, value if isinstance(value, list) else [value])).encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"this text cannot be sent: field {key!r} is not valid UTF-8") from exc
+    try:
+        found = _load_message(rendered)
+    except (MessageValidationError, ValueError) as exc:
+        raise ValueError("this text cannot be sent: it does not form a readable message") from exc
+    for key in sorted(set(message) | set(found)):
+        meant, read = message.get(key), found.get(key)
+        if (key in message) != (key in found):
+            same = False
+        elif isinstance(meant, list):
+            same = isinstance(read, list) and [str(v) for v in read] == [str(v) for v in meant]
+        else:
+            meant = "" if meant is None else str(meant)
+            read = "" if read is None else str(read)
+            if key in BLOCK_SCALAR_FIELDS:  # a block ends with one newline
+                meant, read = meant.rstrip("\n"), read.rstrip("\n")
+            same = meant == read
+        if not same:
+            raise ValueError(f"this text cannot be sent: field {key!r} would not read back the same")
+
+
+class OutboxNotWritten(OSError):
+    """The message has arrived; only the sender's own copy is missing."""
+
+    def __init__(self, inbox_path: Path, cause: OSError) -> None:
+        super().__init__(f"the message was delivered, but its outbox copy was not kept: {cause}")
+        self.inbox_path = inbox_path
+
+
+def _unused_filename(
+    directories: Iterable[Path], sender: str, msg_type: str, suffix: Optional[str]
+) -> str:
+    """A file name that overwrites no message: the random part is short."""
+    places = [place for path in directories for place in (path, path / "archive")]
+    while True:
+        filename = generate_filename(sender, msg_type, suffix)
+        if not any(os.path.lexists(place / filename) for place in places):
+            return filename
 
 
 def write_message_files(
@@ -448,19 +572,21 @@ def write_message_files(
 
     Creates directories if they don't exist. Returns (inbox_path, outbox_path).
     """
-    filename = generate_filename(sender, msg_type, suffix)
-
     inbox_dir = project_dir / "agents" / recipient / "inbox"
     outbox_dir = project_dir / "agents" / sender / "outbox"
 
     inbox_dir.mkdir(parents=True, exist_ok=True)
     outbox_dir.mkdir(parents=True, exist_ok=True)
 
+    filename = _unused_filename((inbox_dir, outbox_dir), sender, msg_type, suffix)
     inbox_path = inbox_dir / filename
     outbox_path = outbox_dir / filename
 
     _atomic_write_text(inbox_path, yaml_content)
-    _atomic_write_text(outbox_path, yaml_content)
+    try:
+        _atomic_write_text(outbox_path, yaml_content)
+    except OSError as exc:
+        raise OutboxNotWritten(inbox_path, exc) from exc
 
     return inbox_path, outbox_path
 
@@ -475,24 +601,50 @@ def write_broadcast_files(
 ) -> Tuple[List[Path], Path]:
     """Write YAML to each recipient's inbox and a single sender outbox copy.
 
-    Returns (list_of_inbox_paths, outbox_path).
+    Returns (list_of_inbox_paths, outbox_path). An error after the first
+    delivery names who has the message: sent to all again, they get it twice.
     """
-    filename = generate_filename(sender, msg_type, suffix)
-
+    inboxes = [project_dir / "agents" / recipient / "inbox" for recipient in recipients]
     outbox_dir = project_dir / "agents" / sender / "outbox"
+    filename = _unused_filename((outbox_dir, *inboxes), sender, msg_type, suffix)
     outbox_dir.mkdir(parents=True, exist_ok=True)
     outbox_path = outbox_dir / filename
     _atomic_write_text(outbox_path, yaml_content)
 
     inbox_paths: List[Path] = []
-    for recipient in recipients:
-        inbox_dir = project_dir / "agents" / recipient / "inbox"
-        inbox_dir.mkdir(parents=True, exist_ok=True)
+
+    def reached(inbox_dir: Path) -> bool:
+        # Two names can lead to one inbox. The message itself proves nothing:
+        # its receiver may have archived it by now.
+        return any(_same_folder(inbox_dir, path.parent) for path in inbox_paths)
+
+    for inbox_dir in inboxes:
         inbox_path = inbox_dir / filename
-        _atomic_write_text(inbox_path, yaml_content)
+        try:
+            if not reached(inbox_dir):
+                inbox_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_text(inbox_path, yaml_content)
+        except OSError as exc:
+            if not inbox_paths:
+                raise
+            names: Dict[bool, List[str]] = {True: [], False: []}
+            for name, inbox in zip(recipients, inboxes):
+                names[reached(inbox)].append(name)
+            raise OSError(
+                f"delivered to {', '.join(names[True])}, but not to "
+                f"{', '.join(names[False])}: {exc}; send it again only to "
+                "those it did not reach"
+            ) from exc
         inbox_paths.append(inbox_path)
 
     return inbox_paths, outbox_path
+
+
+def _same_folder(one: Path, other: Path) -> bool:
+    try:
+        return one == other or os.path.samefile(one, other)
+    except OSError:
+        return False
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -524,7 +676,10 @@ def _parse_status_yaml(raw: str) -> Optional[str]:
     try:
         import yaml  # type: ignore
 
-        loaded = yaml.safe_load(raw)
+        from _oacp_yaml import bounded, too_much
+
+        # The recipient wrote it, and must not be able to hold up who writes to them.
+        loaded = yaml.load(raw, Loader=bounded(yaml.SafeLoader))
         if isinstance(loaded, dict):
             val = loaded.get("status")
             if val is not None:
@@ -532,8 +687,9 @@ def _parse_status_yaml(raw: str) -> Optional[str]:
         return None
     except ImportError:
         pass
-    except Exception:
-        pass
+    except Exception as exc:
+        if too_much(exc):
+            return None
 
     # Regex fallback: match top-level "status: <value>" line
     m = re.match(r"^status:\s*(.+)$", raw, re.MULTILINE)
@@ -552,8 +708,9 @@ def _check_recipient_status(project_dir: Path, recipient: str, priority: str) ->
     if not status_path.is_file():
         return None
     try:
-        raw = status_path.read_text(encoding="utf-8")
-        status_value = _parse_status_yaml(raw)
+        from message_verify import read_status_bounded
+
+        status_value = _parse_status_yaml(read_status_bounded(status_path))
         if status_value == "offline":
             if priority == "P0":
                 return f"WARNING: P0 message to OFFLINE agent '{recipient}' — consider out-of-band notification!"
@@ -637,6 +794,28 @@ def _sign_rendered_message(
     return signed.decode("utf-8"), [s.kid for s in signers]
 
 
+def _unknown_name_warnings(project_dir: Path, recipients: Iterable[str]) -> List[str]:
+    """What to say about a project or recipients that do not exist yet.
+
+    A mistyped name creates a workspace or an inbox that nobody reads. In a
+    home without any project there is no name to mistype.
+    """
+    projects, project = project_dir.parent, project_dir.name
+    if not projects.is_dir():
+        return []
+    if not project_dir.is_dir():
+        return [
+            f"WARNING: project {project!r} did not exist under {projects} and was created "
+            "without agents, so nobody reads this message. If the name is right, move "
+            f"{project_dir} away and set the project up with `oacp init` before you send again."
+        ]
+    return [
+        f"WARNING: {name!r} is not an agent of {project!r} here; "
+        f"add it with: oacp agent add {project} {name}"
+        for name in recipients if not (project_dir / "agents" / name).is_dir()
+    ]
+
+
 def send_message(
     project: str,
     sender: str,
@@ -677,7 +856,7 @@ def send_message(
         oacp_dir = Path(oacp_dir).expanduser()
 
     # Parse recipient(s)
-    recipients_list = [r.strip() for r in recipient.split(",") if r.strip()]
+    recipients_list = list(dict.fromkeys(r.strip() for r in recipient.split(",") if r.strip()))
     is_broadcast = len(recipients_list) > 1
 
     # Validate agent names don't contain path traversal components
@@ -703,7 +882,7 @@ def send_message(
                 conversation_id = parent_info["conversation_id"]
         else:
             warnings.append(
-                f"WARNING: parent message '{in_reply_to}' not found in {sender}'s inbox/outbox "
+                f"WARNING: parent message '{in_reply_to}' not found in {sender}'s inbox, archive or outbox "
                 f"— thread may be broken! A new conversation_id will be generated."
             )
             if not conversation_id:
@@ -732,6 +911,7 @@ def send_message(
         channel=channel,
         autonomy_hint=autonomy_hint,
     )
+    msg["id"] = unused_message_id(project_dir, sender)
 
     # Validate
     errors = validate_message_dict(msg)
@@ -740,6 +920,8 @@ def send_message(
 
     # Render YAML
     yaml_content = render_yaml(msg)
+
+    _check_reads_back(msg, yaml_content)
 
     # Sign-on-send: render-unsigned once → append auth trailer once → the
     # atomic write below ships those exact bytes (byte covenant).
@@ -758,6 +940,8 @@ def send_message(
         status_warning = _check_recipient_status(project_dir, r, priority)
         if status_warning:
             warnings.append(status_warning)
+    if not dry_run:
+        warnings += _unknown_name_warnings(project_dir, recipients_list)
 
     report: Dict[str, Any] = {
         "message_id": msg["id"],
@@ -792,16 +976,22 @@ def send_message(
         report["inbox_paths"] = [str(p) for p in inbox_paths]
         report["outbox_path"] = str(outbox_path)
     else:
-        inbox_path, outbox_path = write_message_files(
-            project_dir=project_dir,
-            sender=sender,
-            recipient=recipients_list[0],
-            msg_type=msg_type,
-            yaml_content=yaml_content,
-            suffix=suffix,
-        )
+        try:
+            inbox_path, outbox_path = write_message_files(
+                project_dir=project_dir,
+                sender=sender,
+                recipient=recipients_list[0],
+                msg_type=msg_type,
+                yaml_content=yaml_content,
+                suffix=suffix,
+            )
+            report["outbox_path"] = str(outbox_path)
+        except OutboxNotWritten as exc:
+            # Reported as a failure, it would be sent a second time.
+            inbox_path = exc.inbox_path
+            report["outbox_path"] = None
+            report.setdefault("warnings", []).append(f"WARNING: {exc}; do not send it again")
         report["inbox_path"] = str(inbox_path)
-        report["outbox_path"] = str(outbox_path)
 
     return report
 
@@ -860,7 +1050,7 @@ def main() -> int:
     parser.add_argument(
         "--in-reply-to",
         default=None,
-        help="Parent message ID — auto-inherits conversation_id from parent (searches sender inbox/outbox)",
+        help="Parent message ID — auto-inherits conversation_id from parent (searches sender inbox, archive and outbox)",
     )
     parser.add_argument("--context-keys", default=None, help="Context keys (inline)")
     parser.add_argument(
@@ -937,7 +1127,14 @@ def main() -> int:
                 json_output=args.json_output,
             )
             return 2
-        context_keys = ck_path.read_text(encoding="utf-8").rstrip("\n")
+        try:
+            context_keys = ck_path.read_text(encoding="utf-8-sig").rstrip("\n")
+        except (OSError, UnicodeDecodeError) as exc:
+            _emit_error(
+                f"cannot read context-keys file {args.context_keys_file}: {exc}",
+                json_output=args.json_output,
+            )
+            return 2
 
     # Parse --expires into ISO 8601 expires_at
     expires_at = None
@@ -972,7 +1169,7 @@ def main() -> int:
             autonomy_hint=args.autonomy_hint,
             sign=args.sign,
         )
-    except (ValueError, SigningUnavailableError) as exc:
+    except (OSError, ValueError, SigningUnavailableError) as exc:
         _emit_error(str(exc), json_output=args.json_output)
         return 1
 

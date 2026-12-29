@@ -88,7 +88,8 @@ def _render_status_yaml(
         model = "unknown"
     lines = [
         f"runtime: {runtime}",
-        f"model: {model}",
+        # Free text from the profile: YAML quotes it where it has to.
+        yaml.safe_dump({"model": model}, allow_unicode=True, width=float("inf")).rstrip(),
         "status: available",
         'current_task: ""',
         "capabilities:",

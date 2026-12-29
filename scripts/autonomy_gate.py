@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -20,7 +21,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import yaml
 
@@ -32,6 +33,7 @@ from _oacp_constants import (
     locked_audit,
     utc_now_iso,
 )
+from _oacp_yaml import bounded, too_much
 from validate_message import validate_message_dict
 
 
@@ -245,6 +247,11 @@ PINNED_REASON_CODES = frozenset(
         "message_valid",
         "mode_always_pause",
         "policy_auth_invalid",
+        "private_review_accepted",
+        "private_review_held",
+        "private_review_ineligible",
+        "private_review_round_exceeded",
+        "private_review_unverified",
         "public_visibility_pause",
         "risk_obvious_no_profile",
         "risk_threshold_passed",
@@ -268,6 +275,7 @@ PAUSE_REASON_CODES = PINNED_REASON_CODES - frozenset(
         "message_hash_recorded",
         "message_not_expired",
         "message_valid",
+        "private_review_accepted",
         "risk_threshold_passed",
         "task_profile_not_required",
         "task_profile_present",
@@ -507,9 +515,23 @@ def load_yaml_strict(path: Path) -> Dict[str, Any]:
     return data
 
 
+def _json_ready(value: Any) -> Any:
+    """*value* with everything that YAML knows and JSON does not, such as a date, as text."""
+    if isinstance(value, dict):
+        return {
+            key if key is None or isinstance(key, (str, int, float)) else str(key):
+            _json_ready(item) for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(item) for item in value]
+    if value is None or isinstance(value, (str, int, float)):
+        return value
+    return str(value)
+
+
 def _parse_yaml_mapping(raw: bytes, path: Path) -> Dict[str, Any]:
     """Parse a mapping from an already-read snapshot (never re-reads *path*)."""
-    data = yaml.safe_load(raw.decode("utf-8"))
+    data = yaml.load(raw.decode("utf-8"), Loader=bounded(yaml.SafeLoader))
     if not isinstance(data, dict):
         raise ValueError(f"{path} must contain a YAML mapping")
     return data
@@ -808,6 +830,9 @@ def validate_receiver_config(config: Dict[str, Any]) -> List[str]:
     elif "enabled" in grants and not isinstance(grants.get("enabled"), bool):
         errors.append("autonomy.continuation_grants.enabled must be a boolean")
 
+    if not isinstance(autonomy.get("allow_private_reviews", False), bool):
+        errors.append("autonomy.allow_private_reviews must be a boolean")
+
     private_repos = autonomy.get("private_repo_allowlist", [])
     if private_repos is None:
         private_repos = []
@@ -838,8 +863,13 @@ def receiver_policy(config: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
             autonomy.get("allow_without_task_profile") or []
         ),
         "continuation_grants_enabled": bool(continuation.get("enabled", False)),
+        "allow_private_reviews": autonomy.get("allow_private_reviews", False),
         "private_repo_allowlist": list(autonomy.get("private_repo_allowlist") or []),
     }
+
+
+#: Where the body says what only explains a pause, and must not cause one.
+_ADVISORY = ("task_profile", "expected_pauses")
 
 
 def extract_task_profile(body: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -892,8 +922,9 @@ def extract_task_profile(body: str) -> Tuple[Optional[Dict[str, Any]], Optional[
             block.append(next_line[base_indent:])
 
         try:
-            data = yaml.safe_load("\n".join(block))
-        except yaml.YAMLError:
+            data = yaml.load(
+                "\n".join(block), Loader=bounded(yaml.SafeLoader, advisory=_ADVISORY))
+        except Exception:  # a bad date or tag raises more than YAMLError
             return None, "task_profile_unparsable"
         if not isinstance(data, dict) or not isinstance(data.get("task_profile"), dict):
             return None, "task_profile_unparsable"
@@ -1140,23 +1171,46 @@ def _record_lexical_note(
         notes.append(note)
 
 
+def _negated_at_its_end(pattern: re.Pattern[str], text: str) -> bool:
+    """``pattern.search(text)`` for the two patterns above, without its cost.
+
+    They want a term of at most 3 words of at most 12 letters, and then at most
+    160 characters up to the end. So the search starts where the first such term
+    could; from the beginning it took seconds on a text that repeats one word.
+    """
+    start = max(len(text) - 160, 0)
+    for _word in range(3):
+        start = len(text[:max(start - 12, 0)].rstrip())
+    return pattern.search(text, start) is not None
+
+
+@functools.lru_cache(maxsize=4)
+def _negated_blocks(body: str) -> Dict[int, bool]:
+    """Where each line of *body* starts: is the block it goes on with negated?
+
+    The nearest heading above decides, unless there is an empty line in between.
+    """
+    at, negated = 0, False
+    found = {0: False}
+    for line, whole in zip(body.splitlines(), body.splitlines(keepends=True)):
+        at += len(whole)
+        stripped = line.strip()
+        if not stripped:
+            negated = False
+        elif ATX_HEADING_RE.match(line) or stripped.endswith(":"):
+            negated = _negated_at_its_end(BLOCK_NEGATION_PREFIX_RE, stripped)
+        found[at] = negated
+    return found
+
+
 def _match_is_negated(body: str, match: re.Match[str]) -> bool:
     prefix = body[:match.start()]
     boundary = max(prefix.rfind(mark) for mark in ("\n", ".", "!", "?", ";", "—", "–"))
     clause_prefix = prefix[boundary + 1:]
-    if NEGATION_PREFIX_RE.search(clause_prefix) is not None:
+    if _negated_at_its_end(NEGATION_PREFIX_RE, clause_prefix):
         return True
 
-    match_line_start = prefix.rfind("\n") + 1
-    preceding_lines = body[:match_line_start].splitlines()
-    for line in reversed(preceding_lines):
-        stripped = line.strip()
-        if not stripped:
-            return False
-        is_heading = bool(ATX_HEADING_RE.match(line)) or stripped.endswith(":")
-        if is_heading:
-            return BLOCK_NEGATION_PREFIX_RE.search(stripped) is not None
-    return False
+    return _negated_blocks(body)[prefix.rfind("\n") + 1]
 
 
 def _contextual_match_is_negated(
@@ -1216,9 +1270,16 @@ def _match_is_reference_only(
         if (position := body.find(mark, match.end())) >= 0
     ]
     right = min(right_candidates) if right_candidates else len(body)
-    clause_start = left + 1
-    clause = body[clause_start:right]
+    start, end = match.start() - left - 1, match.end() - left - 1
+    return any(
+        first <= start and end <= last
+        for first, last in _references(label, body[left + 1:right])
+    )
 
+
+@functools.lru_cache(maxsize=4)
+def _references(label: str, clause: str) -> List[Tuple[int, int]]:
+    """Where *clause* only names what *label* stands for."""
     if label == "merge":
         reference_patterns = (
             re.compile(
@@ -1244,15 +1305,11 @@ def _match_is_reference_only(
             ),
         )
     else:
-        return False
-
-    for reference_pattern in reference_patterns:
-        for reference in reference_pattern.finditer(clause):
-            reference_start = clause_start + reference.start()
-            reference_end = clause_start + reference.end()
-            if reference_start <= match.start() and match.end() <= reference_end:
-                return True
-    return False
+        return []
+    return [
+        reference.span()
+        for pattern in reference_patterns for reference in pattern.finditer(clause)
+    ]
 
 
 def _match_is_clause_bounded(match: re.Match[str]) -> bool:
@@ -1665,25 +1722,90 @@ def evaluation_identity(
     return f"eval-{digest[:16]}"
 
 
+def _named_for(path: Path, message_id: str) -> bool:
+    """Whether *path* has a name that the gate gives to a record of *message_id*."""
+    name = re.escape(_safe_message_id(message_id)) + r"(_[0-9a-f]{8})?\.yaml"
+    return re.fullmatch(r"\d{8}T\d{6}Z_" + name, path.name) is not None
+
+
+def records_naming(
+    audit_dir: Path, value: str
+) -> Iterator[Tuple[Path, Dict[str, Any]]]:
+    """Every readable record of *audit_dir* whose name or text holds *value*.
+
+    Records are kept forever, so only those are parsed, and damage to any other
+    goes unnoticed. The shortcut is for a value like ``msg-1``, which is always
+    text: another may be the text of a number or of ``true``, which YAML writes
+    in several ways. A damaged file that may be a record of *value* is a
+    ValueError: skipped, it could let a message in twice. One that was cut off
+    may hold the ID no more, or half of it, but it still has its name.
+    """
+    plain = re.fullmatch(r"[A-Za-z]+-[A-Za-z0-9._-]+", value) is not None
+    needle = value.encode("utf-8") if plain else b""
+    for path in sorted(audit_dir.glob("*.yaml")):
+        named, text = _named_for(path, value), b""
+        try:
+            if not path.is_file():
+                raise OSError("not a regular file")  # reading a named pipe would not end
+            raw = path.read_bytes()
+            # UTF-16 puts a zero byte beside each letter, and a backslash can
+            # write a letter as its number or break a word over two lines.
+            text = raw.replace(b"\0", b"")
+            if not named and needle not in text and b"\\" not in raw:
+                continue
+            record = yaml.safe_load(raw.decode("utf-8"))
+            if named:
+                found = str(record.get("message_id") or "") if isinstance(record, dict) else ""
+                # Two IDs can share a name. But the gate never ends a record with
+                # the ID, so another ID at the end is what a cut left of this one.
+                if not _named_for(path, found) or (
+                    found != value and list(record)[-1] == "message_id"
+                ):
+                    raise ValueError("it does not hold the message ID that its name says")
+        except Exception as exc:  # PyYAML lets some errors of a value through
+            if isinstance(exc, OSError):
+                ours = named and os.path.lexists(path)  # not removed meanwhile
+            else:
+                other = re.match(r"\d{8}T\d{6}Z_", path.name) and not named
+                ours = needle in text or not other
+            if ours:
+                why = " ".join(str(exc).split())  # a YAML error has several lines
+                raise ValueError(f"cannot read the audit record {path}: {why}") from exc
+            continue
+        if isinstance(record, dict):
+            yield path, record
+
+
+def is_evaluation_of(
+    path: Path, audit: Mapping[str, Any], receiver: str, message_id: str
+) -> bool:
+    """Whether the record *audit* at *path* matches this logical identity.
+
+    One of the message without its receiver or decision was cut off or edited: a
+    ValueError, because it cannot say whether the message was accepted.
+    """
+    if str(audit.get("message_id") or "") != message_id:
+        return False
+    owner = audit.get("receiver")
+    if owner and isinstance(owner, str) and owner != receiver:
+        return False
+    if owner != receiver or audit.get("decision") not in ("auto_accepted", "paused"):
+        raise ValueError(f"the audit record {path} lacks its receiver or decision")
+    return True
+
+
 def find_prior_evaluations(
     audit_dir: Optional[Path],
     receiver: str,
     message_id: str,
 ) -> List[Tuple[Path, Dict[str, Any]]]:
-    """Return every readable audit record matching this logical identity."""
+    """Return every audit record matching this logical identity."""
     if not message_id or audit_dir is None or not audit_dir.is_dir():
         return []
-    priors: List[Tuple[Path, Dict[str, Any]]] = []
-    for audit_path in sorted(audit_dir.glob("*.yaml")):
-        try:
-            audit = yaml.safe_load(audit_path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            continue
-        if not isinstance(audit, dict):
-            continue
-        if audit.get("message_id") == message_id and audit.get("receiver") == receiver:
-            priors.append((audit_path, audit))
-    return priors
+    return [
+        (path, audit) for path, audit in records_naming(audit_dir, message_id)
+        if is_evaluation_of(path, audit, receiver, message_id)
+    ]
 
 
 def _prior_evaluation_id(prior: Mapping[str, Any], receiver: str) -> str:
@@ -2017,22 +2139,18 @@ def prior_auto_accept_exists(
     message_id: str,
     receiver: str,
     audit_dir: Optional[Path],
+    *,
+    include_human_reviews: bool = False,
 ) -> bool:
-    if not message_id or audit_dir is None or not audit_dir.is_dir():
-        return False
-    for audit_path in audit_dir.glob("*.yaml"):
-        try:
-            audit = yaml.safe_load(audit_path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            continue
-        if not isinstance(audit, dict):
-            continue
-        if audit.get("message_id") != message_id:
-            continue
-        if audit.get("receiver") != receiver:
-            continue
+    for _path, audit in find_prior_evaluations(audit_dir, receiver, message_id):
         if audit.get("decision") == "auto_accepted":
             return True
+        # Opting in must not turn an already handled manual invocation into
+        # a fresh start or supersede the human's decision on the same ID.
+        if include_human_reviews and audit.get("message_type") in ("review_request", "review_addressed"):
+            result = audit.get("result") or {}
+            if (result.get("human_outcome") or {}).get("recorded") or result.get("completed_at_utc"):
+                return True
     return False
 
 
@@ -2196,6 +2314,248 @@ def _audit_consumed_round(audit: Dict[str, Any], now: dt.datetime) -> bool:
     )
 
 
+PRIVATE_REVIEW_EFFECTS = (*DEFAULT_REVIEW_SIDE_EFFECTS, "comments_on_github", "submits_github_review")
+PRIVATE_REVIEW_LIMIT = 3
+
+
+def _review_fields(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Read just the identity and limits the private policy needs, never a head."""
+    try:
+        body = yaml.load(message["body"], Loader=bounded(_StrictYamlLoader))
+    except Exception:  # Invalid YAML scalars can also raise non-YAML errors.
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _review_identity(body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    repo, pr = body.get("repo"), body.get("pr")
+    if not isinstance(repo, str) or not REPO_SLUG_RE.fullmatch(repo):
+        return None
+    if type(pr) is not int or pr < 1:
+        return None
+    return {"repo": repo.lower(), "pr": pr}
+
+
+def _review_binding(message: Dict[str, Any], body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Preserve a PR number for holds even when the body cannot grant a start."""
+    pair = _review_identity(body)
+    related = str(message.get("related_pr") or "").strip()
+    if pair and (not related or related == str(pair["pr"])):
+        return pair
+    # If the two numbers conflict, both need a human check. Neither is
+    # enough to attribute work or permission to a particular repository.
+    numbers = []
+    for value in (related, str(body.get("pr") or "").strip()):
+        if re.fullmatch(r"[0-9]{1,20}", value) and int(value) > 0 and int(value) not in numbers:
+            numbers.append(int(value))
+    if not numbers:
+        return None
+    binding = {"pr": numbers[0]}
+    if len(numbers) > 1:
+        binding["body_pr"] = numbers[1]
+    return binding
+
+
+def _review_history(
+    audit_dir: Path, receiver: str, review: Dict[str, Any], now: dt.datetime
+) -> Tuple[int, Optional[List[Dict[str, Any]]]]:
+    """Count unique starts and reserve pending admissions across threads.
+
+    The caller holds the receiver's review lock through publication. An
+    approved request that has not started yet occupies a slot too. Otherwise
+    concurrent messages with different IDs could all claim the last round.
+    """
+    counted = set()
+    restrictions = []
+    for path in sorted(audit_dir.glob("*.yaml")):
+        if not path.is_file():
+            raise ValueError(f"cannot read review history at {path}")
+        prior = load_yaml_strict(path)
+        if prior.get("message_type") not in ("review_request", "review_addressed"):
+            continue
+        if prior.get("scope_envelope_source") == "private_review" and not valid_private_review(prior):
+            raise ValueError(f"incomplete private review history at {path}")
+        binding = prior.get("review")
+        if binding is None:
+            # Pre-policy history has no authoritative PR binding. The reviewer
+            # must reconcile existing PRs before enabling or using the rule.
+            continue
+        if not isinstance(binding, dict):
+            raise ValueError(f"invalid review identity at {path}")
+        pair = _review_identity(binding)
+        partial = (set(binding) in ({"pr"}, {"pr", "body_pr"})
+                   and all(type(n) is int and n > 0 for n in binding.values()))
+        if not pair and not partial:
+            raise ValueError(f"invalid review identity at {path}")
+        matches = review["pr"] in binding.values() if partial else pair == review
+        if prior.get("receiver") != receiver or not matches:
+            continue
+        result = prior.get("result")
+        identity = prior.get("message_id")
+        if (not isinstance(identity, str) or not identity or not isinstance(result, dict)
+                or prior.get("decision") not in ("paused", "auto_accepted")
+                or result.get("final_state") not in FINAL_STATES):
+            raise ValueError(f"incomplete review history at {path}")
+        outcome = result.get("human_outcome") or {}
+        checkpoint = result.get("threshold_checkpoint") or {}
+        state = result["final_state"]
+        # A refusal belongs to the PR even after a replacement message or
+        # policy revision. A new human decision can still admit one round.
+        if (outcome.get("decision") == "declined"
+                or (outcome.get("grant") or {}).get("decision") == "denied"
+                or result.get("cancelled_by") == "human"
+                or checkpoint.get("action") in ("reauthorization_declined", "paused_for_reauthorization")
+                or state == "blocked"):
+            return 0, None
+        if state == "superseded":
+            continue
+        if state == "cancelled" and result.get("work_started_at_utc") is None:
+            # A withdrawal before work carries zero actuals, not a start.
+            continue
+        approved = outcome.get("recorded") is True and outcome.get("decision") in (
+            "approved", "modified"
+        )
+        if (state == "paused" and not approved
+                and prior["message_type"] == "review_request"):
+            return 0, None
+        # An approval in another conversation cannot give this message
+        # authority, but its narrower limits still constrain the opt-in.
+        grant = outcome.get("grant") or {}
+        if grant.get("decision") in ("approved", "modified"):
+            scope, error = normalize_continuation_scope(grant.get("granted_scope"))
+            if (partial or not approved or error or not scope
+                    or now > _parse_utc_z(scope["expires_at_utc"])):
+                return 0, None
+            restrictions.append(scope)
+        if partial:
+            continue
+        if prior["decision"] == "auto_accepted" or approved:
+            # Include reserved starts, even before the work clock is set.
+            if state in ("pending", "paused") or _audit_consumed_round(prior, now):
+                counted.add(identity)
+            elif state in ("done", "error", "cancelled"):
+                raise ValueError(f"uncertain review start at {path}")
+    return len(counted), restrictions
+
+
+def _private_review_envelope(
+    review: Dict[str, Any], priority: str, thresholds: Dict[str, Any]
+) -> Dict[str, Any]:
+    envelope = default_scope_envelope({"priority": priority})
+    envelope["target_repo"] = review["repo"]
+    for name in ("estimated_minutes", "expected_files_touched"):
+        cap = min(envelope[name], thresholds["max_" + name])
+        envelope[name] = min(cap, review.get("prior_limits", {}).get(name, cap))
+    for effect in PRIVATE_REVIEW_EFFECTS:
+        envelope[effect] = effect in review["side_effects"]
+    external = envelope["comments_on_github"] or envelope["submits_github_review"]
+    envelope.update(external_side_effects=external, sends_oacp_reply_only=not external)
+    return envelope
+
+
+def _private_review_reason(
+    message: Dict[str, Any],
+    body: Dict[str, Any],
+    review: Optional[Dict[str, Any]],
+    policy: Dict[str, Any],
+    receiver: str,
+    audit_dir: Optional[Path],
+    now: dt.datetime,
+    grant: Dict[str, Any],
+) -> Optional[str]:
+    """Check PR-wide limits independently of a narrower thread grant."""
+    granted = grant["decision"] == "accepted"
+    if (not review or not _review_identity(review)
+            or message.get("to") != receiver or message.get("from") == receiver
+            or not message.get("conversation_id")
+            or str(message.get("related_pr")) != str(review["pr"])
+            or review["repo"] not in {repo.lower() for repo in policy["private_repo_allowlist"]}
+            or body.get("public_visibility", False) is not False
+            or "task_profile" in body or ("continuation_grants" in body and not granted)
+            or any(name in body for name in (*CONTINUATION_SIDE_EFFECT_FIELDS, *LEGACY_PROFILE_BOOL_FIELDS)
+                   if name != "public_visibility")):
+        return "private_review_ineligible"
+    declared = body.get("round", 1)
+    limit = body.get("max_rounds", PRIVATE_REVIEW_LIMIT)
+    if (type(declared) is not int or declared < 1
+            or type(limit) is not int or not 1 <= limit <= PRIVATE_REVIEW_LIMIT
+            or any(type(body[key]) is not int or body[key] != value
+                   for key, value in (("review_round", declared), ("max_review_rounds", limit))
+                   if key in body)):
+        return "private_review_ineligible"
+    effects = body.get("side_effects", [])
+    if (not isinstance(effects, list)
+            or any(effect not in PRIVATE_REVIEW_EFFECTS for effect in effects)
+            or len(effects) != len(set(effects))):
+        return "private_review_ineligible"
+    if audit_dir is None:
+        return "private_review_unverified"
+    consumed, restrictions = _review_history(audit_dir, receiver, review, now)
+    if restrictions is None:
+        return "private_review_held"
+    requested = sorted(set(DEFAULT_REVIEW_SIDE_EFFECTS).union(effects))
+    if restrictions:
+        for scope in restrictions:
+            if (message["type"] not in scope["allowed_types"]
+                    or any(not scope[effect] for effect in requested)):
+                return "private_review_held"
+            limit = min(limit, scope["max_round"])
+        # A thread grant governs checkpoints directly. If it exceeds an
+        # earlier PR constraint, require a decision rather than widening it.
+        limits = {}
+        for name, key in (("estimated_minutes", "max_actual_minutes"),
+                          ("expected_files_touched", "max_actual_files_touched")):
+            limits[name] = min(scope[key] for scope in restrictions)
+            if granted and grant["scope"][key] > limits[name]:
+                return "private_review_held"
+        review["prior_limits"] = limits
+    effective = max(declared, 1 + consumed, grant.get("effective_round") or 1)
+    review.update(
+        round=declared, effective_round=effective, max_rounds=limit, side_effects=requested,
+    )
+    if effective > limit or (granted and effective > grant["scope"]["max_round"]):
+        return "private_review_round_exceeded"
+    return None
+
+
+def valid_private_review(record: Dict[str, Any]) -> bool:
+    """Validate the durable decision independently of today's receiver config."""
+    review = record.get("review")
+    policy_auth = record.get("policy_auth")
+    envelope = record.get("scope_envelope")
+    caps = record.get("thresholds")
+    if (not isinstance(review, dict) or not _review_identity(review)
+            or not isinstance(policy_auth, dict) or policy_auth.get("status") != "verified"
+            or policy_auth.get("signer_agent") != record.get("receiver")
+            or record.get("message_type") != "review_request"
+            or record.get("scope_envelope_source") != "private_review"
+            or not isinstance(caps, dict)
+            or any(type(caps.get(k)) is not int or caps[k] < 0 for k in NUMERIC_THRESHOLD_KEYS)
+            or not isinstance(envelope, dict)):
+        return False
+    if "prior_limits" in review:
+        limits = review["prior_limits"]
+        if (not isinstance(limits, dict) or set(limits) != {"estimated_minutes", "expected_files_touched"}
+                or any(type(v) is not int or v < 0 for v in limits.values())):
+            return False
+    effects = review.get("side_effects")
+    if (not isinstance(effects, list)
+            or any(e not in PRIVATE_REVIEW_EFFECTS for e in effects)
+            or not set(DEFAULT_REVIEW_SIDE_EFFECTS).issubset(effects)
+            or len(effects) != len(set(effects))
+            or any(type(review.get(k)) is not int for k in ("round", "effective_round", "max_rounds"))
+            or not 1 <= review["round"] <= review["effective_round"] <= review["max_rounds"] <= PRIVATE_REVIEW_LIMIT):
+        return False
+    grant = record.get("continuation_grant")
+    if (not isinstance(grant, dict) or grant.get("request_present") is not False
+            or grant.get("decision") not in ("missing_approval", "ignored_disabled")
+            or record.get("mode") != "auto_review" or not record.get("conversation_id")):
+        return False
+    expected = _private_review_envelope(review, envelope.get("risk_tier", ""), caps)
+    return (envelope == expected
+            and all(type(envelope[k]) is type(v) for k, v in expected.items()))
+
+
 def _prior_thread_grant(
     message: Dict[str, Any],
     audit_dir: Optional[Path],
@@ -2211,6 +2571,8 @@ def _prior_thread_grant(
     created = _parse_utc_z(str(message.get("created_at_utc") or ""))
     now = _aware_utc(now_utc)
     for path in sorted(audit_dir.glob("*.yaml")):
+        if not path.is_file():
+            continue
         try:
             audit = load_yaml_strict(path)
         except (OSError, ValueError, yaml.YAMLError):
@@ -2290,13 +2652,13 @@ def _continuation_declaration(message: Dict[str, Any]) -> Dict[str, Any]:
     body = str(message.get("body") or "")
     errors = []
     try:
-        parsed = yaml.load(body, Loader=_StrictYamlLoader)
-    except (yaml.YAMLError, ValueError, TypeError):
+        parsed = yaml.load(body, Loader=bounded(_StrictYamlLoader, advisory=_ADVISORY))
+    except Exception as exc:  # a bad date or tag raises more than YAMLError
         parsed = None
         # Profile fences are ordinary task prose; generic invocation
         # declarations live in the structured body, not inside that profile.
         prose = re.sub(r"(?ms)^```[^\n]*\n.*?^```[ \t]*$", "", body)
-        if message.get("type") in REVIEW_LIFECYCLE_TYPES or re.search(
+        if too_much(exc) or message.get("type") in REVIEW_LIFECYCLE_TYPES or re.search(
             r"(?m)^(?:[ \t]*(?:round|side_effects)|continuation_grants)[ \t]*:", prose
         ):
             errors.append("body")
@@ -3536,6 +3898,7 @@ def evaluate_autonomy(
     now_utc: Optional[dt.datetime] = None,
     policy_auth: Optional[Dict[str, Any]] = None,
     message_raw: Optional[bytes] = None,
+    verified_review_intake: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate a message/config pair and return a canonical decision dict.
 
@@ -3555,6 +3918,7 @@ def evaluate_autonomy(
     expected_declared, expected_codes, logged_notes = (
         _expected_pause_declaration(body)
     )
+    review: Optional[Dict[str, Any]] = None
     profile_snapshot: Optional[Dict[str, Any]] = None
     envelope_source: Optional[str] = None
     # Resolved below; pre-bound so early pauses (malformed config) can
@@ -3588,11 +3952,19 @@ def evaluate_autonomy(
                 for key in ("status", "signer_agent", "signer_kid", "reason")
             }
         decision["receiver"] = receiver
-        decision["sender"] = message.get("from")
-        decision["message_id"] = message.get("id")
-        decision["message_type"] = message.get("type")
-        decision["conversation_id"] = message.get("conversation_id")
-        decision["parent_message_id"] = message.get("parent_message_id")
+        for key, field in (
+            ("sender", "from"),
+            ("message_id", "id"),
+            ("message_type", "type"),
+            ("conversation_id", "conversation_id"),
+            ("parent_message_id", "parent_message_id"),
+        ):
+            # An invalid message may hold a date or a list here. Records name
+            # messages by text.
+            value = message.get(field)
+            decision[key] = value if value is None else str(value)
+        if review is not None:
+            decision["review"] = review
         decision.setdefault("task_profile", profile_snapshot)
         # Every envelope names where it came from; a null envelope (only
         # ever legitimate on a pause taken before construction) names
@@ -3674,6 +4046,11 @@ def evaluate_autonomy(
     except AutonomyConfigError:
         return paused("always_pause", ["config_malformed"], "config_malformed")
 
+    # Keep the PR binding on manual review receipts too. A later opt-in
+    # must not erase a human refusal, or reset reviews in a different thread.
+    if msg_type in ("review_request", "review_addressed"):
+        review_body = _review_fields(message)
+        review = _review_binding(message, review_body)
     if mode == "always_pause":
         return paused(mode, ["mode_always_pause"])
 
@@ -3688,7 +4065,11 @@ def evaluate_autonomy(
     if message_expired(message, now_utc):
         return paused(mode, ["message_expired"])
 
-    if prior_auto_accept_exists(str(message.get("id") or ""), receiver, audit_dir):
+    if prior_auto_accept_exists(
+        str(message.get("id") or ""), receiver, audit_dir,
+        include_human_reviews=policy["allow_private_reviews"]
+        and msg_type in ("review_request", "review_addressed"),
+    ):
         return paused(mode, ["message_replayed"])
 
     if msg_type in REVIEW_LIFECYCLE_TYPES:
@@ -3702,10 +4083,35 @@ def evaluate_autonomy(
             receiver=receiver,
             now_utc=now_utc,
         )
-        if grant_result["decision"] != "accepted":
+        # A failed or narrower thread grant never falls back to policy.
+        # The opt-in covers requests only, not context or reviewer outputs.
+        use_policy = (
+            msg_type == "review_request" and policy["allow_private_reviews"]
+            and grant_result["decision"] in ("missing_approval", "ignored_disabled")
+            and not grant_result.get("request_present")
+        )
+        # A PR-wide refusal or spent slot also wins over an earlier
+        # thread grant. Without the opt-in, generic grants are unchanged.
+        check_grant = policy["allow_private_reviews"] and grant_result["decision"] == "accepted"
+        if use_policy or check_grant:
+            if (not verified_review_intake or not policy_auth
+                    or policy_auth.get("status") != "verified" or message_raw is None):
+                return paused(mode, ["private_review_unverified"], grant_result=grant_result)
+            reason = _private_review_reason(
+                message, review_body, review, policy, receiver, audit_dir, _aware_utc(now_utc),
+                grant_result,
+            )
+            if reason:
+                return paused(mode, [reason], grant_result=grant_result)
+        if use_policy:
+            assert review is not None
+            envelope = _private_review_envelope(review, message["priority"], policy["thresholds"])
+            envelope_source = "private_review"
+        elif grant_result["decision"] == "accepted":
+            envelope = continuation_scope_envelope(message, grant_result)
+            envelope_source = "continuation_grant"
+        else:
             return paused(mode, grant_result["reason_codes"], grant_result=grant_result)
-        envelope = continuation_scope_envelope(message, grant_result)
-        envelope_source = "continuation_grant"
         checkpoint = evaluate_threshold_checkpoint(
             envelope, grant_result, actuals, policy=policy
         )
@@ -3729,7 +4135,7 @@ def evaluate_autonomy(
                     "message_valid",
                     "message_not_expired",
                     "message_hash_recorded",
-                    "continuation_grant_accepted",
+                    "private_review_accepted" if use_policy else "continuation_grant_accepted",
                     "workspace_check_required",
                 ],
                 "scope_envelope": envelope,
@@ -4113,6 +4519,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # policy_sha256 must name the same bytes signed and unsigned.
         config.pop("auth", None)
 
+        intake: Dict[str, Any] = {}
         message_raw = read_message_bounded(args.message)
         if policy_auth["status"] != policy_signing.POLICY_STATUS_INVALID:
             # Verified intake runs under the (now authorized) config
@@ -4145,51 +4552,72 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         message = _parse_yaml_mapping(message_raw, args.message)
         actuals = load_yaml_file(args.actuals) if args.actuals else None
-        decision = evaluate_autonomy(
-            message,
-            config,
-            actuals,
-            message_path=args.message,
-            audit_dir=args.audit_dir,
-            receiver=args.receiver,
-            policy_auth=policy_auth,
-            message_raw=message_raw,
-        )
-        if args.audit_dir is not None and decision.get("reason_codes") != [
-            "message_replayed"
-        ]:
-            # Re-evaluations supersede rather than duplicate: an identical
-            # evaluation (same bytes, same policy, same verdict) adopts the
-            # existing record, and a changed one closes every live
-            # predecessor as superseded so exactly one evaluation per
-            # logical message stays live. The whole sequence is one
-            # logical-identity transaction inside persist_evaluation.
-            outcome = persist_evaluation(
-                args.audit_dir,
-                decision,
-                config=config,
-                message=message,
-                message_path=args.message,
-                policy_path=args.config,
-                receiver=args.receiver,
+        # Serialize the PR-wide count and its reservation. The existing
+        # identity transaction alone protects only one message ID.
+        review_lock = contextlib.nullcontext()
+        verified_review = False
+        if args.audit_dir is not None and message.get("type") in ("review_request", "review_addressed"):
+            args.audit_dir.mkdir(parents=True, exist_ok=True)
+            review_lock = locked_audit(args.audit_dir / ".review_admissions")
+            canonical = args.config.resolve().parent / "audit" / "autonomy_decisions"
+            autonomy = config.get("autonomy")
+            if isinstance(autonomy, dict) and autonomy.get("allow_private_reviews") is True:
+                # Only parse the authenticated snapshots. Ambiguous mappings
+                # cannot supply either the opt-in or the target.
+                for raw in (config_raw, message_raw):
+                    yaml.load(raw, Loader=bounded(_StrictYamlLoader))
+            verified_review = (
+                intake.get("mode") == "enforce"
+                and (intake.get("message_auth") or {}).get("status") == "verified"
+                and args.audit_dir.resolve() == canonical
             )
-            decision["evaluation_id"] = outcome["evaluation_id"]
-            if outcome["action"] == "adopted":
-                decision["adopted_audit_record"] = str(outcome["audit_path"])
-                print(
-                    f"NOTE: adopted existing evaluation "
-                    f"{outcome['evaluation_id']}; no duplicate record written",
-                    file=sys.stderr,
+        with review_lock:
+            decision = evaluate_autonomy(
+                message,
+                config,
+                actuals,
+                message_path=args.message,
+                audit_dir=args.audit_dir,
+                receiver=args.receiver,
+                policy_auth=policy_auth,
+                message_raw=message_raw,
+                verified_review_intake=verified_review,
+            )
+            if args.audit_dir is not None and decision.get("reason_codes") != [
+                "message_replayed"
+            ]:
+                # Re-evaluations supersede rather than duplicate: an identical
+                # evaluation (same bytes, same policy, same verdict) adopts the
+                # existing record, and a changed one closes every live
+                # predecessor as superseded so exactly one evaluation per
+                # logical message stays live. The whole sequence is one
+                # logical-identity transaction inside persist_evaluation.
+                outcome = persist_evaluation(
+                    args.audit_dir,
+                    decision,
+                    config=config,
+                    message=message,
+                    message_path=args.message,
+                    policy_path=args.config,
+                    receiver=args.receiver,
                 )
-            if outcome["superseded"]:
-                print(
-                    f"NOTE: superseded {len(outcome['superseded'])} prior "
-                    "evaluation(s) for this message",
-                    file=sys.stderr,
-                )
-        elif args.audit_dir is not None:
-            print("NOTE: replay detected; audit record not written", file=sys.stderr)
-        print(json.dumps(decision, indent=2))
+                decision["evaluation_id"] = outcome["evaluation_id"]
+                if outcome["action"] == "adopted":
+                    decision["adopted_audit_record"] = str(outcome["audit_path"])
+                    print(
+                        f"NOTE: adopted existing evaluation "
+                        f"{outcome['evaluation_id']}; no duplicate record written",
+                        file=sys.stderr,
+                    )
+                if outcome["superseded"]:
+                    print(
+                        f"NOTE: superseded {len(outcome['superseded'])} prior "
+                        "evaluation(s) for this message",
+                        file=sys.stderr,
+                    )
+            elif args.audit_dir is not None:
+                print("NOTE: replay detected; audit record not written", file=sys.stderr)
+        print(json.dumps(_json_ready(decision), indent=2))
         return 0
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import unicodedata
 from contextlib import contextmanager, nullcontext
 from importlib import resources
 from pathlib import Path
+
+from _oacp_lock import exclusive_lock
 
 AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -17,7 +20,7 @@ REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # names the contract it was produced under. Moves only under the
 # contract-version rule (docs/protocol/autonomy.md, "Contract version");
 # the spec's own literals must agree (tests/test_spec_version.py).
-SPEC_VERSION = "0.5.3"
+SPEC_VERSION = "0.5.5"
 CREATABLE_RUNTIMES = ("claude", "codex", "cursor", "gemini")
 ALL_RUNTIMES = ("claude", "codex", "cursor", "gemini", "human", "unknown")
 CODEX_SESSION_START_CONTEXT_LIMIT = 2_500
@@ -63,8 +66,41 @@ AGENT_SUBDIRS = tuple(path for scope, path, _ in WORKSPACE_LAYOUT if scope == "a
 
 def validate_project_name(name: str) -> None:
     """Preserve the project-name boundary used by init and agent addition."""
+    if not name:
+        raise ValueError("project name must not be empty")
     if name.startswith(".") or "/" in name or "\\" in name:
         raise ValueError("project name must not contain path separators or start with '.'")
+
+
+def is_project_folder_name(name: str) -> bool:
+    """Whether *name*, exactly as it is, can name one folder in ``projects/``."""
+    import os
+
+    try:
+        validate_project_name(name)
+        size = len(os.fsencode(name))
+    except ValueError:
+        return False
+    return size <= 255 and one_line(name) == name
+
+
+def project_name_from_marker(data: object) -> str | None:
+    """The project that the content of a ``.oacp`` or ``workspace.json`` names."""
+    name = data.get("project_name") if isinstance(data, dict) else None
+    if isinstance(name, bool) or not isinstance(name, (str, int, float)):
+        return None
+    name = str(name).rstrip("/")
+    return name if is_project_folder_name(name) else None
+
+
+def one_line(text: str) -> str:
+    """*text* with every control character and line break written as an escape."""
+    return "".join(
+        char.encode("unicode_escape").decode("ascii")
+        if unicodedata.category(char) in {"Cc", "Zl", "Zp"}
+        else char
+        for char in text
+    )
 
 
 def workspace_layout(agents=(), *, scope: str | None = None) -> tuple:
@@ -135,19 +171,11 @@ def locked_audit(audit_path: Path):
     the audit file's own inode is unsound because atomic-replace updates
     swap the inode under waiters, so stale-lock holders would each
     "win" and silently drop each other's blocks. The empty ``.lock``
-    sibling persists; it carries no data. POSIX-only (flock), matching the
-    existing audit-writer requirement.
+    sibling persists; it carries no data.
     """
-    import fcntl
-
     audit_path = Path(audit_path)
-    lock_path = audit_path.with_name(audit_path.name + ".lock")
-    with open(lock_path, "a", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    with exclusive_lock(audit_path.with_name(audit_path.name + ".lock")):
+        yield
 
 
 def atomic_replace_yaml(path: Path, data: dict) -> None:
@@ -220,6 +248,127 @@ def atomic_replace_bytes(path: Path, data: bytes) -> None:
     finally:
         if temp_path is not None and temp_path.exists():
             temp_path.unlink()
+
+
+def _access_list(path: Path) -> bytes | None:
+    """A file's access list beyond its mode, to compare with another; or None."""
+    import errno
+    import os
+    import sys
+
+    if sys.platform == "darwin":
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.acl_get_file.restype = ctypes.c_void_p
+        libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        libc.acl_to_text.restype = ctypes.c_void_p
+        libc.acl_free.argtypes = [ctypes.c_void_p]
+        acl = libc.acl_get_file(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
+        code = ctypes.get_errno()
+        text = libc.acl_to_text(acl, None) if acl else None
+        try:
+            if text:
+                return ctypes.string_at(text)
+        finally:
+            for pointer in (text, acl):
+                if pointer:
+                    libc.acl_free(pointer)
+        if acl or code not in (errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise OSError(code, "cannot read the access list", str(path))
+        return None
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        return os.getxattr(path, "system.posix_acl_access")
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, errno.ENOTSUP):
+            return None
+        raise
+
+
+def _copy_file_access(source: Path, target: Path) -> None:
+    """Give *target* the mode, access list and extended attributes of *source*.
+
+    Raises OSError when they cannot be copied, or when the access list comes
+    out different, as it may where the folder passes one on.
+    """
+    import errno
+    import os
+    import shutil
+    import sys
+
+    if sys.platform == "darwin":
+        import ctypes
+
+        # Python copies neither access lists nor extended attributes there.
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.copyfile.argtypes = [
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32
+        ]
+        flags = 1 | 2 | 4  # COPYFILE_ACL, COPYFILE_STAT, COPYFILE_XATTR
+        if libc.copyfile(os.fsencode(source), os.fsencode(target), None, flags) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(source))
+    else:
+        shutil.copystat(source, target)
+    if _access_list(source) != _access_list(target):
+        raise OSError(errno.EPERM, "cannot keep the access list", str(source))
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Create or replace a text file; a failed write leaves the old one whole.
+
+    Otherwise it acts like a plain write: it follows symlinks, refuses a
+    read-only file, keeps an existing file's mode, owner, access list and
+    extended attributes, and creates a new file under the caller's umask.
+    The new content of an existing file is private until those are in place.
+
+    An existing file is written in place, without that protection, when it is
+    not a regular file (/dev/null, a pipe), has other hard links or cannot be
+    replaced: its folder takes no new file, it cannot be moved over, or its
+    owner or access list cannot be kept. A full disk is never a reason to write
+    in place.
+    """
+    import errno
+    import os
+    import stat
+
+    path = Path(path).resolve()
+    old = path.stat() if path.exists() else None
+    if old is not None and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+    if old is None or (stat.S_ISREG(old.st_mode) and old.st_nlink == 1):
+        temp_path = path.with_name(f".{path.name}.{os.urandom(4).hex()}.tmp")
+        mode = 0o666 if old is None else 0o600
+        writing = False
+        try:
+            with open(
+                temp_path,
+                "x",
+                encoding="utf-8",
+                opener=lambda name, flags: os.open(name, flags, mode),
+            ) as handle:
+                writing = True
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            writing = False
+            if old is not None:
+                new = temp_path.stat()
+                if (new.st_uid, new.st_gid) != (old.st_uid, old.st_gid):
+                    os.chown(temp_path, old.st_uid, old.st_gid)
+                _copy_file_access(path, temp_path)  # after chown, which may clear bits
+                os.utime(temp_path)
+            os.replace(temp_path, path)
+            return
+        except OSError as exc:
+            if old is None or writing or exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise
+        finally:
+            temp_path.unlink(missing_ok=True)
+    path.write_text(content, encoding="utf-8")
 
 
 def _write_if_missing(path: Path, content: str) -> bool:

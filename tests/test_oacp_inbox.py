@@ -120,6 +120,50 @@ class TestListInbox(unittest.TestCase):
         self.assertEqual(message["subject"], "(invalid YAML)")
         self.assertIn("load_error", message)
 
+    def test_message_archived_while_listing_is_left_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for name in ("a.yaml", "b.yaml"):
+                _write_message(
+                    root,
+                    "demo",
+                    "claude",
+                    name,
+                    sender="codex",
+                    msg_type="notification",
+                    priority="P2",
+                    subject=name,
+                    created_at_utc="2026-03-19T12:00:00Z",
+                )
+
+            def listed_then_archived(inbox_dir: Path) -> list:
+                paths = sorted(inbox_dir.glob("*.yaml"))
+                (inbox_dir / "a.yaml").unlink()
+                return paths
+
+            with mock.patch("oacp_inbox._list_inbox_files", listed_then_archived):
+                report = list_inbox("demo", agent="claude", oacp_dir=root)
+        entry = report["agents"][0]
+        self.assertEqual([message["subject"] for message in entry["messages"]], ["b.yaml"])
+        self.assertEqual(entry["message_count"], 1)
+
+    def test_inbox_folder_moved_while_listing_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            inbox = root / "projects" / "demo" / "agents" / "claude" / "inbox"
+            inbox.mkdir(parents=True)
+            iterdir = Path.iterdir
+
+            def moved_then_listed(folder: Path):
+                if folder == inbox and inbox.exists():
+                    inbox.rename(inbox.with_name("moved"))
+                return iterdir(folder)
+
+            with mock.patch.object(Path, "iterdir", moved_then_listed):
+                report = list_inbox("demo", agent="claude", oacp_dir=root)
+            self.assertFalse(inbox.exists())
+        self.assertEqual(report["agents"][0]["message_count"], 0)
+
 
 class TestMainCli(unittest.TestCase):
     def _run_main(self, args):

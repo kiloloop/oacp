@@ -7,7 +7,7 @@ Turns an admitted inbox message's declared ``task_profile`` plus the
 receiver's autonomy config into ``active_envelope.json`` under the agent's
 workspace ``state/`` directory. The Claude PreToolUse hook shim
 (``claude_envelope_hook.py``) reads that file on every tool call and enforces
-the declared constraints at the action layer.
+its file-tool constraints at the action layer; a Bash call passes unread.
 
 The compiler deliberately imports the autonomy gate's normalization and
 pattern constants so the admission spec and the runtime enforcement cannot
@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import fcntl
 import functools
 import hashlib
 import json
@@ -43,6 +42,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from _oacp_constants import ALL_RUNTIMES, SPEC_VERSION, locked_audit, utc_now_iso
+from _oacp_lock import exclusive_lock
+from _oacp_yaml import bounded
 from autonomy_gate import (
     AutonomyConfigError,
     TaskProfileError,
@@ -469,7 +470,7 @@ def _parse_message_snapshot(raw: bytes, path: Path) -> Dict[str, Any]:
     import yaml  # type: ignore
 
     try:
-        data = yaml.safe_load(raw.decode("utf-8"))
+        data = yaml.load(raw.decode("utf-8"), Loader=bounded(yaml.SafeLoader))
     except Exception as exc:
         raise EnvelopeCompileError(f"cannot parse message {path}: {exc}") from exc
     if not isinstance(data, dict):
@@ -662,16 +663,12 @@ def envelope_lock(path: Path) -> Iterator[None]:
     """Serialize envelope read-modify-write cycles across processes.
 
     A sibling lockfile survives the atomic replace of the envelope itself,
-    so flocks always target a stable inode.
+    so waiters always target a stable inode.
     """
     lock_path = path.parent / (path.name + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    with exclusive_lock(lock_path):
+        yield
 
 
 def load_envelope(path: Path) -> Optional[Dict[str, Any]]:

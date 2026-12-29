@@ -5,6 +5,7 @@
 #
 # A packet moves through these states as implementer and reviewer
 # collaborate on a change set. Max 2 async rounds before escalation.
+# For inbox-based PR review rounds, see review_loop.md, Round Limits.
 
 version: "0.1.0"
 

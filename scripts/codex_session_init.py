@@ -15,8 +15,19 @@ from typing import Any, Dict, List, Optional
 
 import yaml  # type: ignore[import-untyped]
 
-from _oacp_constants import CODEX_SESSION_START_CONTEXT_LIMIT, utc_now_iso
-from _oacp_env import resolve_oacp_home
+from _oacp_constants import (
+    CODEX_SESSION_START_CONTEXT_LIMIT,
+    is_project_folder_name,
+    one_line,
+    project_name_from_marker,
+    utc_now_iso,
+)
+from _oacp_env import (
+    OacpHomeError,
+    _home_from_workspace_marker,
+    repo_folders,
+    resolve_oacp_home,
+)
 
 
 PROTOCOL_FILES = (
@@ -56,10 +67,7 @@ def _project_name_from_json(path: Path) -> Optional[str]:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
-    if not isinstance(payload, dict):
-        return None
-    project = str(payload.get("project_name", "")).strip()
-    return project or None
+    return project_name_from_marker(payload)
 
 
 def _project_name_from_workspace_marker(cwd: Path, name: str) -> Optional[str]:
@@ -79,6 +87,26 @@ def _detect_project_name(cwd: Path) -> Optional[str]:
         project = resolver()
         if project:
             return project
+    return _project_name_from_repo(cwd)
+
+
+def _project_name_from_repo(cwd: Path) -> Optional[str]:
+    """The project of the git repo that *cwd* is a subfolder of, or None.
+
+    The nearest marker decides, readable or not, up to the root of the repo:
+    what lies above it belongs to something else. A workspace.json outside of
+    an OACP home is another tool's.
+    """
+    for folder in repo_folders(cwd):
+        name = ".oacp"
+        if not os.path.lexists(folder / name):
+            name = "workspace.json"
+            if _home_from_workspace_marker(folder / name, missing_ok=True) is None:
+                continue
+        try:
+            return _project_name_from_workspace_marker(folder, name)
+        except OSError:
+            return None
     return None
 
 
@@ -252,7 +280,11 @@ def run_session_init(
     dry_run: bool,
     protocol_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    resolved_project = (project or "").strip() or _detect_project_name(cwd)
+    if project is None:
+        resolved_project = _detect_project_name(cwd)
+    else:
+        stated_project = project.rstrip("/")
+        resolved_project = stated_project if is_project_folder_name(stated_project) else None
     resolved_protocol_dir = protocol_dir or _resolve_protocol_dir(cwd)
 
     protocol_results: Dict[str, Dict[str, Any]] = {}
@@ -288,7 +320,10 @@ def run_session_init(
             memory_results[name] = {"path": "", "state": "skipped", "bytes": 0}
         status_result = {"path": "", "state": "no-project"}
         warnings.append(
-            "no project detected from workspace.json or .oacp, and --project not provided"
+            "--project must be the name of one folder in projects/"
+            if project is not None
+            else "no project name found in workspace.json or .oacp, "
+            "and --project not provided"
         )
 
     for name in PROTOCOL_FILES:
@@ -395,7 +430,7 @@ def build_session_start_hook_output(report: Dict[str, Any]) -> Dict[str, Any]:
         "continue": True,
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": _bounded_hook_context("\n".join(lines)),
+            "additionalContext": _bounded_hook_context("\n".join(map(one_line, lines))),
         },
     }
     if report["warnings"]:
@@ -505,8 +540,14 @@ def main() -> int:
             print(json.dumps(_hook_input_error_output(str(exc))))
             return 0
     try:
-        hub_dir = resolve_oacp_home(args.hub_dir).resolve()
         cwd = Path(str(hook_input.get("cwd") or Path.cwd())).expanduser().resolve()
+        home_warning = ""
+        try:
+            hub_dir = resolve_oacp_home(args.hub_dir, cwd=cwd, within_repo=True)
+        except OacpHomeError as exc:
+            home_warning = str(exc)
+            hub_dir = resolve_oacp_home(cwd=cwd, within_repo=True, missing_ok=True)
+        hub_dir = hub_dir.resolve()
         hook_model = str(hook_input.get("model") or "").strip()
         model = hook_model or str(args.model).strip() or "unknown"
         model_warning = ""
@@ -526,12 +567,11 @@ def main() -> int:
             current_task=args.current_task,
             dry_run=args.dry_run,
         )
-        if model_warning:
-            report["warnings"].append(model_warning)
+        report["warnings"] += filter(None, (home_warning, model_warning))
     except Exception as exc:
         if not args.hook:
             raise
-        detail = f"{type(exc).__name__}: {exc}"
+        detail = one_line(f"{type(exc).__name__}: {exc}")
         print(json.dumps(_hook_runtime_error_output(detail)))
         return 0
 

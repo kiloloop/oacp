@@ -5,15 +5,21 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
+import os
+import struct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from _oacp_constants import (  # noqa: E402
+    atomic_write_text,
     AGENT_RE,
     WORKSPACE_LAYOUT,
     existing_agent_names,
@@ -70,6 +76,161 @@ class TestWriteIfMissing(unittest.TestCase):
             self.assertTrue(_write_if_missing(path, "hello"))
             self.assertFalse(_write_if_missing(path, "goodbye"))
             self.assertEqual(path.read_text(encoding="utf-8"), "hello")
+
+
+class TestAtomicWriteText(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.target = self.dir / "file.json"
+        self.target.write_text("old", encoding="utf-8")
+
+    def text(self) -> str:
+        return self.target.read_text(encoding="utf-8")
+
+    def test_replaces_and_keeps_the_mode(self) -> None:
+        self.target.chmod(0o640)
+        inode = self.target.stat().st_ino
+        atomic_write_text(self.target, "neu é")
+        self.assertEqual(self.text(), "neu é")
+        self.assertEqual(self.target.stat().st_mode & 0o777, 0o640)
+        self.assertNotEqual(self.target.stat().st_ino, inode)
+        self.assertEqual(list(self.dir.iterdir()), [self.target])
+
+    def test_new_file_gets_the_usual_mode(self) -> None:
+        plain = self.dir / "plain"
+        plain.write_text("x", encoding="utf-8")
+        atomic_write_text(self.dir / "new", "x")
+        self.assertEqual((self.dir / "new").stat().st_mode, plain.stat().st_mode)
+
+    def test_links_are_followed_and_kept(self) -> None:
+        link, hard = self.dir / "link", self.dir / "hard"
+        link.symlink_to(self.target)
+        atomic_write_text(link, "one")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.text(), "one")
+        os.link(self.target, hard)
+        atomic_write_text(self.target, "two")
+        self.assertEqual(hard.read_text(encoding="utf-8"), "two")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_what_is_not_a_regular_file_is_written_into(self) -> None:
+        pipe, link = self.dir / "pipe", self.dir / "link"
+        os.mkfifo(pipe)
+        link.symlink_to(pipe)
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        atomic_write_text(link, "new")
+        self.assertTrue(pipe.is_fifo())
+        self.assertEqual(os.read(reader, 10), b"new")
+
+    @unittest.skipUnless(hasattr(os, "setxattr"), "needs extended attributes")
+    def test_extended_attributes_are_kept(self) -> None:
+        try:
+            os.setxattr(self.target, "user.note", b"mine")
+        except OSError:
+            self.skipTest("the filesystem has no extended attributes")
+        os.utime(self.target, (1, 1))
+        atomic_write_text(self.target, "new")
+        self.assertEqual(os.getxattr(self.target, "user.note"), b"mine")
+        self.assertGreater(self.target.stat().st_mtime, 1)
+
+    def test_new_content_is_private_until_it_has_the_old_access(self) -> None:
+        self.target.chmod(0o600)
+        self.addCleanup(os.umask, os.umask(0o022))
+        modes, real_open, fsync = [], os.open, os.fsync
+
+        def opened(name, *args, **kwargs):
+            fd = real_open(name, *args, **kwargs)
+            if str(name).endswith(".tmp"):
+                modes.append(os.fstat(fd).st_mode & 0o777)  # still empty
+            return fd
+
+        def synced(fd):
+            modes.append(os.fstat(fd).st_mode & 0o777)
+            fsync(fd)
+
+        with mock.patch("os.open", opened), mock.patch("os.fsync", synced):
+            atomic_write_text(self.target, "secret")
+        self.assertEqual(modes, [0o600, 0o600])
+        self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.text(), "secret")
+
+    def set_access_list(self, path: Path, kind: str) -> None:
+        """The usual entries and one that shuts out user 12345."""
+        entries = [(1, 6, -1), (2, 0, 12345), (4, 4, -1), (16, 4, -1), (32, 4, -1)]
+        value = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHi", *entry) for entry in entries
+        )
+        try:
+            os.setxattr(path, f"system.posix_acl_{kind}", value)
+        except OSError:
+            self.skipTest("the filesystem has no access lists")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs POSIX access lists")
+    def test_access_list_is_kept(self) -> None:
+        self.set_access_list(self.target, "access")
+        before = os.getxattr(self.target, "system.posix_acl_access")
+        inode = self.target.stat().st_ino
+        atomic_write_text(self.target, "new")
+        self.assertEqual(os.getxattr(self.target, "system.posix_acl_access"), before)
+        self.assertNotEqual(self.target.stat().st_ino, inode)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs POSIX access lists")
+    def test_access_list_of_the_folder_is_not_taken_over(self) -> None:
+        self.set_access_list(self.dir, "default")
+        atomic_write_text(self.target, "new")
+        self.assertEqual(self.text(), "new")
+        self.assertNotIn("system.posix_acl_access", os.listxattr(self.target))
+        self.assertEqual(list(self.dir.iterdir()), [self.target])
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs macOS access lists")
+    def test_macos_access_list_and_attributes_are_kept(self) -> None:
+        def run(*command: str) -> str:
+            return subprocess.run(
+                [*command, str(self.target)], check=True, capture_output=True, text=True
+            ).stdout
+
+        def access() -> list:
+            return run("/bin/ls", "-le").splitlines()[1:]
+
+        run("/usr/bin/xattr", "-w", "com.example.note", "mine")
+        inode = self.target.stat().st_ino
+        for rule in ("nobody deny read", "everyone deny read"):
+            run("/bin/chmod", "+a", rule)
+            before = access()
+            self.assertTrue(before)
+            atomic_write_text(self.target, rule)
+            self.assertEqual(access(), before)
+            if rule.startswith("nobody"):
+                self.assertNotEqual(self.target.stat().st_ino, inode)
+        run("/bin/chmod", "-N")
+        self.assertEqual(run("/usr/bin/xattr", "-p", "com.example.note"), "mine\n")
+        self.assertEqual(self.text(), "everyone deny read")
+
+    def test_read_only_file_is_refused(self) -> None:
+        with mock.patch("os.access", return_value=False), self.assertRaises(PermissionError):
+            atomic_write_text(self.target, "new")
+        self.assertEqual(self.text(), "old")
+
+    def test_full_disk_keeps_the_old_file(self) -> None:
+        for step in ("os.fsync", "os.replace"):
+            for code in (errno.ENOSPC, errno.EDQUOT):
+                with self.subTest(step=step, code=code):
+                    with mock.patch(step, side_effect=OSError(code, "full")):
+                        with self.assertRaises(OSError):
+                            atomic_write_text(self.target, "new")
+                    self.assertEqual(self.text(), "old")
+                    self.assertEqual(list(self.dir.iterdir()), [self.target])
+
+    def test_file_that_cannot_be_replaced_is_written_in_place(self) -> None:
+        inode = self.target.stat().st_ino
+        with mock.patch("os.replace", side_effect=OSError(errno.EBUSY, "mounted")):
+            atomic_write_text(self.target, "new")
+        self.assertEqual(self.text(), "new")
+        self.assertEqual(self.target.stat().st_ino, inode)
+        self.assertEqual(list(self.dir.iterdir()), [self.target])
 
 
 class TestTemplatePath(unittest.TestCase):

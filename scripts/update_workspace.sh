@@ -17,13 +17,14 @@ The workspace must already exist (use \`oacp init <project>\` to create one).
 Options:
   --repo PATH       Set repo root for artifact symlinks.
   --link SRC:DST    Create/update symlink: artifacts/DST -> REPO/SRC.
+                    SRC is a file or a folder; DST may be in a subfolder.
                     Can be repeated. Requires --repo.
   --dry-run         Show what would change without making changes.
   --quiet           Suppress unchanged items, only show actions and summary.
 
 Exit codes:
   0  Success (all changes applied or nothing to do)
-  1  Warnings (e.g., broken symlinks)
+  1  Warnings (e.g., broken symlinks) or a file that cannot be written
   2  Usage error
 EOF
   exit 2
@@ -82,6 +83,31 @@ if [[ ! -d "$PROJECT_ROOT" ]]; then
   echo "Error: workspace '$PROJECT_ROOT' does not exist." >&2
   echo "Use 'oacp init' to create a new workspace." >&2
   exit 2
+fi
+
+# ── Guard: links must be valid before anything is changed ────────────────
+if [[ ${#ARTIFACT_LINKS[@]} -gt 0 ]]; then
+  if [[ -z "$REPO_DIR" ]]; then
+    echo "Error: --link requires --repo" >&2
+    exit 2
+  fi
+  for entry in "${ARTIFACT_LINKS[@]}"; do
+    src="${entry%%:*}"
+    dst="${entry##*:}"
+    if [[ "$entry" != *:* || -z "$src" || -z "$dst" ]]; then
+      echo "Error: --link must be SRC:DST: '$entry'" >&2
+      exit 2
+    fi
+    # The pattern is artifacts/ itself: ".", "./", "./."
+    if [[ "$dst" == /* || "/$dst/" == */../* || "$dst" =~ ^\.(/+\.?)*$ ]]; then
+      echo "Error: --link destination must be a path inside artifacts/: '$dst'" >&2
+      exit 2
+    fi
+  done
+  # A relative link target would be read from artifacts/, not from here.
+  if [[ "$REPO_DIR" != /* ]]; then
+    REPO_DIR="$(cd "$PWD/$REPO_DIR" 2>/dev/null && pwd || echo "$PWD/$REPO_DIR")"
+  fi
 fi
 
 # ── Counters ─────────────────────────────────────────────────────────────
@@ -300,17 +326,21 @@ if [[ -f "$WORKSPACE_JSON" ]]; then
     log_action "~" "file workspace.json (dry-run, would update timestamps)"
   else
     python3 -c "
-import json, datetime, sys
+import sys
+sys.path = [sys.argv[3]] + [p for p in sys.path if p]  # not the current folder
+import json, datetime
+from _oacp_constants import atomic_write_text
 path = sys.argv[1]
 version = sys.argv[2]
 with open(path) as f:
     data = json.load(f)
 data['updated_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
 data['spec_version'] = version
-with open(path, 'w') as f:
-    json.dump(data, f, indent=2)
-    f.write('\n')
-" "$WORKSPACE_JSON" "$SPEC_VERSION"
+try:
+    atomic_write_text(path, json.dumps(data, indent=2) + '\n')
+except OSError as exc:
+    sys.exit(f'Error: cannot write {path}: {exc}')
+" "$WORKSPACE_JSON" "$SPEC_VERSION" "$SCRIPT_DIR"
     log_action "~" "file workspace.json (updated timestamps)"
   fi
   ((UNCHANGED+=1))
@@ -319,7 +349,10 @@ else
     log_action "+" "file workspace.json (dry-run)"
   else
     python3 -c "
-import json, datetime, sys
+import sys
+sys.path = [sys.argv[4]] + [p for p in sys.path if p]  # not the current folder
+import json, datetime
+from _oacp_constants import atomic_write_text
 data = {
     'project_name': sys.argv[1],
     'repo_path': None,
@@ -327,53 +360,95 @@ data = {
     'updated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
     'spec_version': sys.argv[2]
 }
-with open(sys.argv[3], 'w') as f:
-    json.dump(data, f, indent=2)
-    f.write('\n')
-" "$PROJECT_NAME" "$SPEC_VERSION" "$WORKSPACE_JSON"
+try:
+    atomic_write_text(sys.argv[3], json.dumps(data, indent=2) + '\n')
+except OSError as exc:
+    sys.exit(f'Error: cannot write {sys.argv[3]}: {exc}')
+" "$PROJECT_NAME" "$SPEC_VERSION" "$WORKSPACE_JSON" "$SCRIPT_DIR"
     log_action "+" "file workspace.json"
   fi
   ((CREATED+=1))
 fi
 
 # ── Phase 6: Symlink management ─────────────────────────────────────────
-# Validate existing symlinks in artifacts/
-if [[ -d "$PROJECT_ROOT/artifacts" ]]; then
-  for link in "$PROJECT_ROOT/artifacts"/*; do
-    [[ -e "$link" || -L "$link" ]] || continue
-    if [[ -L "$link" ]]; then
-      if [[ ! -e "$link" ]]; then
-        log_action "!" "broken symlink: artifacts/$(basename "$link") -> $(readlink "$link")"
-        ((WARNINGS+=1))
+# Print the first folder on the way to artifacts/$1 that is a link leading out
+# of artifacts/ or nowhere.
+folder_leading_out() {
+  local rest="$1" above="" folder real root
+  root="$(cd "$PROJECT_ROOT/artifacts" 2>/dev/null && pwd -P || true)"
+  while [[ "$rest" == */* ]]; do
+    above="$above${rest%%/*}"
+    rest="${rest#*/}"
+    folder="$PROJECT_ROOT/artifacts/$above"
+    if [[ "$PLANNED_LINKS" == *"|$folder|"* ]]; then
+      printf '%s\n' "$above"
+      return
+    elif [[ -L "$folder" ]]; then
+      real="$(cd "$folder" 2>/dev/null && pwd -P || true)"
+      if [[ "$real/" != "$root"/* ]]; then
+        printf '%s\n' "$above"
+        return
       fi
     fi
+    above="$above/"
   done
-fi
+}
+
+# Print the path $1 without empty and "." parts.
+plain_path() {
+  local rest="$1/" clean="" part
+  while [[ "$rest" == */* ]]; do
+    part="${rest%%/*}"
+    rest="${rest#*/}"
+    if [[ -n "$part" && "$part" != "." ]]; then
+      clean="$clean${clean:+/}$part"
+    fi
+  done
+  printf '%s\n' "$clean"
+}
 
 # Create/update symlinks from --link flags
+PLANNED_LINKS=""
 if [[ ${#ARTIFACT_LINKS[@]} -gt 0 ]]; then
-  if [[ -z "$REPO_DIR" ]]; then
-    echo "Error: --link requires --repo" >&2
-    exit 2
-  fi
   for entry in "${ARTIFACT_LINKS[@]}"; do
     src="${entry%%:*}"
-    dst="${entry##*:}"
+    dst="$(plain_path "${entry##*:}")"
     target_path="$REPO_DIR/$src"
     link_path="$PROJECT_ROOT/artifacts/$dst"
-    if [[ -L "$link_path" ]] && [[ "$(readlink "$link_path")" == "$target_path" ]]; then
+    via="$(folder_leading_out "$dst")"
+    if [[ -n "$via" ]]; then
+      log_action "!" "not linked: artifacts/$dst, because the link artifacts/$via leads out of artifacts/ or nowhere"
+      ((WARNINGS+=1))
+    # The report below finds broken links in the top folder of artifacts/ only.
+    elif [[ -L "$link_path" && ( -e "$target_path" || "$dst" != */* ) ]] \
+        && [[ "$(readlink "$link_path")" == "$target_path" ]]; then
       log_action "~" "link artifacts/$dst -> $target_path"
       ((UNCHANGED+=1))
-    elif [[ -d "$target_path" ]]; then
+    elif [[ -e "$link_path" && ! -L "$link_path" ]]; then
+      log_action "!" "not a link, left as it is: artifacts/$dst"
+      ((WARNINGS+=1))
+    elif [[ -e "$target_path" ]]; then
       if [[ "$DRY_RUN" == true ]]; then
         log_action "+" "link artifacts/$dst -> $target_path (dry-run)"
+        PLANNED_LINKS+="|$link_path|"
       else
+        mkdir -p "$(dirname "$link_path")"
         ln -sfn "$target_path" "$link_path"
         log_action "+" "link artifacts/$dst -> $target_path"
       fi
       ((CREATED+=1))
     else
       log_action "!" "link target not found: $target_path"
+      ((WARNINGS+=1))
+    fi
+  done
+fi
+
+# Report links in artifacts/ that are broken, after --link could repair them
+if [[ -d "$PROJECT_ROOT/artifacts" ]]; then
+  for link in "$PROJECT_ROOT/artifacts"/*; do
+    if [[ -L "$link" && ! -e "$link" && "$PLANNED_LINKS" != *"|$link|"* ]]; then
+      log_action "!" "broken symlink: artifacts/$(basename "$link") -> $(readlink "$link")"
       ((WARNINGS+=1))
     fi
   done

@@ -56,10 +56,13 @@ from autonomy_gate import (
     envelope_covers_effect,
     evaluate_threshold_checkpoint,
     evaluation_identity,
+    is_evaluation_of,
     load_yaml_strict,
     normalize_continuation_scope,
     receiver_policy,
+    records_naming,
     resolve_runtime_block,
+    valid_private_review,
 )
 from record_autonomy_outcome import GRANT_DECISIONS, HUMAN_DECISIONS
 
@@ -798,8 +801,18 @@ def _message_supersession_error(record: Dict[str, Any]) -> Optional[str]:
         return "missing message supersession receipt"
     if record.get("superseded_by_evaluation_id") is not None:
         return "message and evaluation supersession cannot be combined"
+    grant = record.get("continuation_grant")
+    reasons = record.get("reason_codes")
+    addressed_without_approval = (
+        record.get("message_type") == "review_addressed"
+        and isinstance(grant, dict)
+        and grant.get("decision") == "missing_approval"
+        and isinstance(reasons, list)
+        and "continuation_grant_missing_approval" in reasons
+    )
     if (record.get("schema_version") != AUTONOMY_AUDIT_SCHEMA_VERSION
-            or record.get("decision") != "paused" or record.get("message_type") != "review_request"
+            or record.get("decision") != "paused"
+            or not (record.get("message_type") == "review_request" or addressed_without_approval)
             or result.get("completion_kind") != "admission_paused"
             or _human_outcome_recorded(record) or result.get("work_started_at_utc") is not None
             or result.get("actual_minutes") not in (None, 0)
@@ -807,7 +820,7 @@ def _message_supersession_error(record: Dict[str, Any]) -> Optional[str]:
             or result.get("predicted_risk_materialized") is True
             or _checkpoint_block(record).get("evaluated") is True
             or result.get("reply_message_id") or result.get("artifacts")):
-        return "message supersession requires a never-admitted review request without work evidence"
+        return "message supersession requires a never-admitted review request or missing-approval review_addressed without work evidence"
     required = {"message_id", "message_sha256", "sender", "receiver", "conversation_id",
                 "source_path", "supersedes_message_id", "disposition_at_utc"}
     if set(receipt) != required:
@@ -829,6 +842,7 @@ def _message_supersession_error(record: Dict[str, Any]) -> Optional[str]:
 
 
 def _finalize_message_supersession(audit_path, record, message_path, now_utc):
+    from _oacp_yaml import bounded
     from autonomy_gate import _StrictYamlLoader
     from message_verify import receiver_intake_context, read_verified_inbox_message, read_message_bounded
     from validate_message import validate_message_dict
@@ -850,7 +864,7 @@ def _finalize_message_supersession(audit_path, record, message_path, now_utc):
     # This terminal receipt requires verified sender evidence even in warn mode.
     context = dict(context, mode="enforce")
     def parse_snapshot(raw, source):
-        message = yaml.load(raw.decode("utf-8"), Loader=_StrictYamlLoader)
+        message = yaml.load(raw.decode("utf-8"), Loader=bounded(_StrictYamlLoader))
         if not isinstance(message, dict):
             raise ValueError("replacement must contain a message mapping")
         return message
@@ -1233,6 +1247,15 @@ def validate_audit_record(
                 f"{sub_basis!r} cannot apply — " + "; ".join(misplaced),
             ))
 
+    reasons = record.get("reason_codes")
+    policy_accepted = isinstance(reasons, list) and "private_review_accepted" in reasons
+    if record.get("scope_envelope_source") == "private_review" or policy_accepted:
+        if not valid_private_review(record) or policy_accepted != (decision == "auto_accepted"):
+            findings.append(_finding(
+                "decision_kind_incoherent",
+                f"{source}: private review lacks a valid PR binding or exceeds its scope",
+            ))
+
     continuation = record.get("continuation_grant")
     if record.get("scope_envelope_source") == "continuation_grant" or (
         decision == "auto_accepted" and isinstance(continuation, dict)
@@ -1355,6 +1378,8 @@ def sweep_audit_dir(audit_dir: Path) -> Dict[str, Any]:
     parsed: Dict[str, Dict[str, Any]] = {}
     for path in sorted(audit_dir.glob("*.yaml")):
         try:
+            if path.is_fifo():  # reading it would not end
+                raise OSError("a named pipe, not a record")
             record = load_audit_strict(path)
         except DuplicateKeyError as exc:
             per_file[path.name] = [_finding(
@@ -1592,18 +1617,11 @@ def _live_siblings(
     if not receiver or not message_id:
         return []
     names: List[str] = []
-    for path in sorted(audit_path.parent.glob("*.yaml")):
+    for path, sibling in records_naming(audit_path.parent, message_id):
         if path.name == audit_path.name:
             continue
-        try:
-            sibling = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            continue
-        if not isinstance(sibling, dict):
-            continue
         if (
-            str(sibling.get("receiver") or "") == receiver
-            and str(sibling.get("message_id") or "") == message_id
+            is_evaluation_of(path, sibling, receiver, message_id)
             and _result_block(sibling).get("final_state") != "superseded"
         ):
             names.append(path.name)
@@ -1688,17 +1706,8 @@ def _resolve_successor(
     parser kept decide the back-reference.
     """
     holders: List[Dict[str, Any]] = []
-    for path in sorted(audit_path.parent.glob("*.yaml")):
-        if path.name == audit_path.name:
-            continue
-        try:
-            candidate = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            continue
-        if not (
-            isinstance(candidate, dict)
-            and candidate.get("evaluation_id") == successor_id
-        ):
+    for path, candidate in records_naming(audit_path.parent, successor_id):
+        if path.name == audit_path.name or candidate.get("evaluation_id") != successor_id:
             continue
         try:
             holders.append(load_audit_strict(path))

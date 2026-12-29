@@ -104,7 +104,7 @@ Agents should update `status.yaml` on:
 
 ### Staleness Threshold
 
-A `status.yaml` file is considered **stale** if `updated_at` is more than **1 hour** old. Stale status files suggest the agent session ended without a clean close. Health checks flag stale status as a warning.
+A `status.yaml` file is considered **stale** if `updated_at` is more than **1 hour** old. It means that nobody has updated it since, which is normal for an idle agent and for one that does not keep this file. Health checks flag stale status as a warning.
 
 ## Mode Resolution
 
@@ -270,6 +270,11 @@ protocol:
 make validate-card ARGS="path/to/agent_card.yaml"
 make validate-card ARGS="--dir path/to/agents/"
 ```
+
+`max_concurrent_tasks` and `quota.reset_day` take whole numbers, and
+`quota.warn_threshold` a number from 0 to 1. A fraction such as `1.5` is refused
+where a whole number is asked for, and `true`, `.nan` and `.inf` are refused
+everywhere.
 
 ### A2A Compatibility
 

@@ -333,6 +333,29 @@ class TestAddAgent(unittest.TestCase):
             self.assertNotIn("trust_level:", card)
             self.assertNotIn("quota:", card)
 
+    def test_status_keeps_any_model_name(self) -> None:
+        for model in ("gpt: x", "claude #1", "- a", "yes", "5", "it's \"x\"", "é", "x" * 200):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as tmpdir:
+                root = self._make_project(Path(tmpdir))
+                profile = root / "agents" / "eve" / "profile.yaml"
+                profile.parent.mkdir(parents=True)
+                profile.write_text(
+                    yaml.safe_dump({"name": "eve", "runtime": "codex", "model": model}),
+                    encoding="utf-8",
+                )
+                agent_dir = add_agent("demo", "eve", oacp_root=root, runtime="codex")["agent_dir"]
+                text = (agent_dir / "status.yaml").read_text(encoding="utf-8")
+                self.assertEqual(yaml.safe_load(text)["model"], model)
+                self.assertEqual(text.splitlines()[2], "status: available")
+
+    def test_empty_project_name_creates_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "projects").mkdir()
+            with self.assertRaisesRegex(ValueError, "must not be empty"):
+                add_agent("", "eve", oacp_root=root)
+            self.assertEqual(list(root.rglob("*")), [root / "projects"])
+
 
 if __name__ == "__main__":
     unittest.main()

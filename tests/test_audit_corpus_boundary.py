@@ -4,8 +4,8 @@
 ``audit/autonomy_decisions/``; anything under a subdirectory is history.
 
 Every corpus reader lists ``audit_dir.glob("*.yaml")`` — the finalizer
-sweep and sibling lookup, both doctor passes, the gate's replay lookups,
-and the envelope hook's overlay lookup. Nothing else pins that boundary,
+sweep and sibling lookup, both doctor passes, and the gate's replay
+lookups. Nothing else pins that boundary,
 and the archive convention (``audit/autonomy_decisions/archive/<sweep>/``)
 depends on it: an archived record must never be re-validated, re-counted,
 replayed, or consulted as authority. Each case plants a record that WOULD
@@ -31,7 +31,6 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import autonomy_gate  # noqa: E402
-import claude_envelope_hook as hook  # noqa: E402
 import finalize_autonomy_record  # noqa: E402
 import oacp_doctor  # noqa: E402
 
@@ -205,47 +204,3 @@ class TestGateReplayLookups:
             )
             is True
         )
-
-
-def _reauthorization_record(message_id: str, message_sha256: str) -> Dict[str, Any]:
-    """A complete, coherent resumed re-authorization: the one record shape
-    that widens an envelope when it is a direct child."""
-    assert "approved" in autonomy_gate.REAUTH_DECISIONS
-    return {
-        "message_id": message_id,
-        "receiver": RECEIVER,
-        "message_sha256": message_sha256,
-        "result": {
-            "final_state": "pending",
-            "threshold_checkpoint": {
-                "reauthorization": {
-                    "presented": True,
-                    "channel": autonomy_gate.REAUTH_GOVERNING_CHANNELS[0],
-                    "decision": "approved",
-                    "disposition": "resumed",
-                    "scope": {"max_actual_files_touched": 9},
-                }
-            },
-        },
-    }
-
-
-class TestEnvelopeOverlay:
-    def test_overlay_lookup_reads_direct_children_only(
-        self, corpus: Dict[str, Any]
-    ) -> None:
-        context = hook.WorkspaceContext(
-            oacp_root=corpus["oacp_root"],
-            project="proj",
-            receiver=RECEIVER,
-            message_id="msg-20260901000000-alice-0099",
-            message_sha256="a" * 64,
-        )
-        audit_dir = context.audit_dir()
-        assert audit_dir == corpus["audit_dir"]
-        record = _reauthorization_record(context.message_id, context.message_sha256)
-        _plant_history(audit_dir, "reauth.yaml", record)
-        assert hook._reauthorized_scope(context) is None
-        # Control: as a direct child the same record widens the bound.
-        _dump(audit_dir / "reauth.yaml", record)
-        assert hook._reauthorized_scope(context) == {"max_actual_files_touched": 9}

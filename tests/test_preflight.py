@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -121,6 +122,26 @@ class TestConflictMarkerScan(unittest.TestCase):
             result = check_conflict_markers(repo, runner=runner)
             self.assertFalse(result.passed)
             self.assertIn("notes.md:2: " + marker_base, result.details)
+
+
+class TestConflictMarkerFileNames(unittest.TestCase):
+    def test_every_file_name_is_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            names = ["übersicht.md", "日本.md", "日\t本.md", 'a "quoted" name.md', "back\\slash.md", "tab\t.md"]
+            for name in names:
+                _write(repo / name, "<" * 7 + " HEAD\n")
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            for quotepath in ("true", "false"):
+                subprocess.run(
+                    ["git", "-C", str(repo), "config", "core.quotepath", quotepath], check=True
+                )
+                result = check_conflict_markers(repo)
+                self.assertFalse(result.passed)
+                for name in names:
+                    with self.subTest(quotepath=quotepath, name=name):
+                        self.assertIn(f"{name}:1: ", result.details)
 
 
 class TestYamlValidation(unittest.TestCase):

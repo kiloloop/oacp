@@ -62,6 +62,11 @@ inside the repo without `OACP_HOME` set (`oacp init` prints this hint):
 ln -sf $OACP_HOME/projects/<project>/workspace.json /path/to/repo/.oacp
 ```
 
+After you move `$OACP_HOME`, link each repo again. Until then commands that find
+the home through the old link stop with an error, unless `OACP_HOME` or
+`--oacp-dir` names the new place. `oacp init` creates the home that the link
+names.
+
 ## 3) Set up templates (source checkout only)
 
 `oacp init` does not create role, guardrail or skills-manifest files, and the
@@ -95,7 +100,9 @@ Edit each file and fill in the `# CUSTOMIZE:` points.
 
 `oacp setup <runtime>` generates the runtime's configuration files in the repo.
 Run it from the repo the agent works in; the project is read from the `.oacp`
-marker when `--project` is omitted:
+marker when `--project` is omitted. At session start, Codex also finds the marker
+from a subfolder, up to the root of the git repo. Both use a project name only if
+it is the name of one folder: no path separator, control character or leading dot.
 
 ```bash
 oacp setup claude --project <project>
@@ -136,6 +143,16 @@ make update PROJECT=<project>
 # Or dry-run to preview changes:
 make update PROJECT=<project> ARGS="--dry-run"
 ```
+
+To link files or folders of a repo into `artifacts/`:
+
+```bash
+make update PROJECT=<project> ARGS="--repo /path/to/repo --link docs:docs --link README.md:notes/README.md"
+```
+
+A link is created or moved, but a real file or folder of that name is left as it
+is, with a warning (exit code 1). The same goes for a name below a link that
+leads out of `artifacts/`.
 
 Packaged installs ship the same script as `_scripts/update_workspace.sh` inside
 the installed `oacp` package; run it with `bash <path> <project> [--dry-run]`.

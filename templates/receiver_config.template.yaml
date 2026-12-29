@@ -18,11 +18,13 @@ autonomy:
   # Populate explicitly with repositories independently known to be private.
   # allow_pr_artifacts never trusts the sender's visibility declaration alone.
   private_repo_allowlist: []
+  # A signed, enforcing receiver may start up to three reviews per listed
+  # private PR. Includes requested review actions only. Never permits merge.
+  allow_private_reviews: false
   continuation_grants:
     # Default-off. When enabled, receivers may honor explicit same-thread
     # continuation grants that stay inside the granted scope envelope.
-    # Also governs recognition of review-loop grants (a granted_scope
-    # review_loop block auto-continues in-scope follow-up review rounds).
+    # Review continuation uses the flat grant's allowed_types.
     # Enabling recognition never creates standing authority by itself:
     # authority exists only in a prior human-approved grant audit.
     enabled: false

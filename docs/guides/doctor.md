@@ -45,7 +45,7 @@ checked as a phantom agent if a runtime creates it in that location.
 Scans each agent's `inbox/` directory for pending messages and staleness.
 
 - Reports message count per agent inbox
-- Flags inboxes with messages older than 24 hours as stale
+- Flags inboxes with messages older than 24 hours as stale. A message is as old as the time in its file name, or as its file if that is older
 - Warns if an agent's inbox directory is missing
 
 ### 4. Schemas
@@ -65,7 +65,8 @@ Validates each agent's receiver-autonomy setup (see `docs/protocol/autonomy.md`)
   receiver-controlled `private_repo_allowlist` entries, and
   `continuation_grants`; an absent config is fine (defaults to `always_pause`)
 - **audit directory** — warns if `agents/<agent>/audit/autonomy_decisions/` is missing
-- **orphaned policy refs** — warns when an audit event's `policy_path` points at a config file that no longer exists
+- **orphaned policy refs** — warns when an audit event's `policy_path` points at a config file that no longer exists. After the OACP home has moved, the same file in the project counts
+- **old audit records** — counts records that only lack what older versions did not write, one line per kind and without a warning. A record whose human decision was overwritten still warns
 
 ### 6. Trust Root
 
@@ -88,7 +89,7 @@ when the project has any trust files; skips otherwise.
 Checks each agent's `status.yaml` for presence and freshness.
 
 - Warns if `status.yaml` is missing for a registered agent
-- Flags status files not updated within the last hour as stale (the agent may have exited without a clean shutdown)
+- Flags status files not updated within the last hour as stale. That is normal for an agent that is idle or does not keep this file
 
 ## Sample output
 
@@ -151,7 +152,7 @@ $ oacp doctor --project my-project
 [!] Agent Status
     [+] claude/status.yaml — present
     [!] codex/status.yaml — stale (updated 26h ago)
-        Agent may have exited without clean close
+        Normal when the agent is idle or doesn't keep this file
 
 No issues found.
 ```
@@ -168,6 +169,8 @@ Each line starts with a severity indicator:
 | `[-]` | Skipped | No — an optional check that was not run |
 
 Category headers show the worst severity among their checks. If any check is `[x]`, the category header is `[x]` too.
+
+What an agent wrote in its own files is shown as text only: `?` stands for a character that could act on your terminal, and `|` starts each further line of the same text.
 
 The exit code reflects the overall result:
 - **0** — no errors (warnings are non-blocking)
@@ -215,7 +218,8 @@ The exit code reflects the overall result:
 | Issue | Fix |
 |-------|-----|
 | `<agent>/status.yaml — not found` | Create from template: `templates/agent_status.template.yaml` |
-| `<agent>/status.yaml — stale` | The agent may have crashed or exited without cleanup. Restart the agent session or manually update `updated_at` |
+| `<agent>/status.yaml — stale` | Nothing to do if the agent is idle or does not keep this file. Its next session updates the file, or `--fix` renews the timestamp. It leaves the file alone when an agent saves it meanwhile, or when the date is not on one line with `updated_at:` |
+| `<agent>/status.yaml — empty` | An interrupted write can leave it like this. `--fix` creates it again |
 
 ## CLI options
 
@@ -224,7 +228,7 @@ oacp doctor                          # environment checks only
 oacp doctor --project <name>         # full workspace + agent checks
 oacp doctor --json                   # machine-readable JSON output
 oacp doctor --project <name> --json  # full checks in JSON format
-oacp doctor --project <name> --fix   # auto-fix safe issues (missing inbox dirs, missing/stale status.yaml)
+oacp doctor --project <name> --fix   # auto-fix safe issues (missing inbox dirs, missing/empty/stale status.yaml)
 oacp doctor -o report.txt            # save report to file
 ```
 

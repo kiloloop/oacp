@@ -147,7 +147,7 @@ def _strict_json_loads(raw: bytes, what: str) -> Any:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
     except AuthFormatError:
         raise
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise AuthFormatError(f"{what} is not valid JSON: {exc}") from exc
 
 

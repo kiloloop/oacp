@@ -4,7 +4,16 @@
 
 Defines an inbox-based automated review loop for multi-agent code review. This protocol replaces manual review coordination with a structured message exchange that drives author-reviewer interaction through findings, fixes, and quality gate verification.
 
-The review loop reuses the existing inbox/outbox messaging infrastructure (`docs/protocol/inbox_outbox.md`) and the findings packet format (`templates/findings_packet.template.yaml`).
+Use the [inbox and outbox](inbox_outbox.md) for all review results. In
+0.5.5, both `review_feedback` and `review_lgtm` carry the full findings in
+the message body, including deferred items. This copy governs if another
+copy differs. A packet path is optional. GitHub copies require permission
+and a private repository. Never silently shorten a finding. If complete
+evidence exceeds the message limit, pause for a lossless delivery method.
+For an older path-only message, verify the referenced packet against the
+round and head or ask for the missing evidence.
+
+The examples use realistic message formats with synthetic names and data.
 
 ## Relationship to Inbox/Outbox
 
@@ -41,6 +50,14 @@ Author                                    Reviewer (invocation A)
 
 A single reviewer invocation handles one round and then exits. If a round returns `review_feedback`, the author addresses findings and explicitly re-invokes the reviewer with a new `review_request` for round N+1.
 
+Coalesce `review_addressed` with the matching next `review_request` before
+admission; the request owns the invocation. If the addressed message already
+has a never-admitted `missing_approval` pause, close its audit through the
+[message-supersession finalizer](autonomy.md#closing-a-sender-superseded-never-admitted-review)
+after verifying that both messages concern the same repository, PR and next
+invocation. This applies to archived requests from completed loops as well;
+it does not admit a review or infer closure from age alone.
+
 ## Message Schemas
 
 ### `review_request`
@@ -55,13 +72,14 @@ type: "review_request"
 priority: "P1"
 created_at_utc: "2026-02-13T10:00:00Z"
 related_pr: "86"
+conversation_id: "conv-20260213-author-86"
 subject: "Review: review loop protocol (#86)"
 body: |
   pr: 86
   repo: acme/widgets
   branch: claude/review-loop-protocol
   round: 1
-  max_rounds: 2
+  max_rounds: 3
   declared_head: 4f6c2a9d8e1b3c5a7f0d2e4b6a8c1e3f5a7b9d0c
   diff_summary: |
     Adds review loop protocol spec, reviewer workflow,
@@ -81,9 +99,9 @@ body: |
 | `pr` | Yes | Pull request number |
 | `branch` | Yes | Branch name under review |
 | `diff_summary` | Yes | Brief summary of the changes |
-| `repo` | No* | Repository slug (`owner/repo`). *Required on granted rounds; the review workflow validates it against the approved thread's repository and PR before work |
+| `repo` | No* | Repository slug (`owner/repo`). *Required for private review admission and granted rounds; the review workflow validates it against the approved thread's repository and PR before work |
 | `round` | No* | 1-based review round of this request (default `1`). *Declare explicitly on granted follow-up rounds; the receiver floors it against its own audit trail |
-| `max_rounds` | No | Round cap the author declares for this review: `2` by default, `3` at most (see Round Limits). A request past the cap carries `human_direction` |
+| `max_rounds` | No | Round cap the author declares for this review: `3` by default for new requests, with lower limits honored (see Round Limits). A request past the cap carries `human_direction` |
 | `declared_head` | No | Full commit SHA the author believes is the PR head. Advisory only — the reviewer never trusts it (see Exact-Head Validation) |
 | `side_effects` | No* | GitHub actions the round needs beyond the defaults (`writes_findings_packet`, `sends_oacp_reply`), from `comments_on_github` and `submits_github_review`. *Required whenever the round expects any GitHub action: omission declares the defaults only, and the reviewer withholds every undeclared action (reported in `withheld_side_effects`) — on a repository whose ruleset requires a submitted review, an undeclared `submits_github_review` costs a round |
 | `human_direction` | No* | Who sanctioned a round past `max_rounds`, when, and its scope. *Required on such a round (see Escalation) |
@@ -107,7 +125,29 @@ created_at_utc: "2026-02-13T10:30:00Z"
 related_pr: "86"
 subject: "Review feedback: round 1 (#86)"
 body: |
-  findings_packet: packets/findings/20260213_review_loop_codex_r1.yaml
+  findings:
+    - id: F-001
+      severity: P1
+      blocking: true
+      status: open
+      area: review
+      file: scripts/review.py
+      line: 42
+      repro: Run the reviewer with an empty diff.
+      expected: Return a clear no-change result.
+      evidence: Selecting the first path raises IndexError.
+      recommendation: Check for empty input before indexing and test that case.
+    - id: F-002
+      severity: P1
+      blocking: true
+      status: open
+      area: review
+      file: scripts/review.py
+      line: 53
+      repro: Omit the round limit and return three blocking verdicts.
+      expected: Escalate after round three.
+      evidence: The default of five schedules a fourth review.
+      recommendation: Default to three and test escalation.
   validated_head: 4f6c2a9d8e1b3c5a7f0d2e4b6a8c1e3f5a7b9d0c
   round: 1
   blocking_count: 2
@@ -125,7 +165,8 @@ body: |
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `findings_packet` | Yes | Path to the findings packet (relative to project workspace) |
+| `findings` | Yes | All findings with location, observed behavior, reproduction, expected behavior and a concrete remedy. Use `[]` if none. |
+| `findings_packet` | No | Supplemental packet path relative to the project workspace |
 | `validated_head` | Yes | Full SHA of the live PR head the findings bind to — the exact-head resolution, never the request's `declared_head` (see Exact-Head Validation) |
 | `round` | Yes | Current review round number (1-based) |
 | `blocking_count` | Yes | Number of blocking findings in this round |
@@ -133,7 +174,7 @@ body: |
 | `escalation` | No | Escalation marker (for example `max_rounds_exceeded` or `reviewer_budget_exceeded`) |
 | `telemetry` | No | Optional telemetry map with `model`, `turns`, `input_tokens`, `output_tokens`, `wall_time_s`, `est_cost_usd` |
 
-The findings packet follows the standard format in `templates/findings_packet.template.yaml`.
+The findings use the fields in `templates/findings_packet.template.yaml`.
 
 Finding `id` values (`F-NNN`) are per round. A packet may give each finding a
 stable `fingerprint` — a hash of the file plus the rule class or normalized
@@ -160,11 +201,13 @@ created_at_utc: "2026-02-13T11:00:00Z"
 related_pr: "86"
 subject: "Feedback addressed: round 1 (#86)"
 body: |
+  repo: acme/widgets
+  pr: 86
   commit_sha: 9b1d7e3f5a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b
   changes_summary: |
     Fixed both blocking issues:
     - Added missing error handling for empty diff
-    - Corrected max_rounds default from 5 to 2
+    - Corrected max_rounds default from 5 to 3
   round: 1
   touched_files:
     - docs/protocol/review_loop.md
@@ -204,6 +247,18 @@ body: |
   merge_ready: true
   validated_head: 9b1d7e3f5a2c4e6b8d0f1a3c5e7b9d2f4a6c8e0b
   withheld_side_effects: []
+  findings:
+    - id: F-004
+      severity: P3
+      blocking: false
+      status: open
+      area: docs
+      file: docs/protocol/review_loop.md
+      line: 22
+      repro: Read the fallback instructions after a timeout.
+      expected: Name the escalation recipient.
+      evidence: The text just says to escalate.
+      recommendation: Identify the coordinator in the fallback step.
   nits:
     - nit_id: NIT-001
       tier: P3
@@ -226,6 +281,8 @@ body: |
 
 | Field | Required | Description |
 |-------|----------|-------------|
+| `findings` | Yes | Full findings including any deferred nits, or `[]` when none remain |
+| `findings_packet` | No | Supplemental packet path |
 | `quality_gate_result` | Yes | Result of the quality gate check (`pass` or `fail`) |
 | `merge_ready` | Yes | Whether the PR is ready to merge (`true` or `false`) |
 | `validated_head` | Yes | Full SHA of the live PR head the approval binds to; the author's completion check compares it with the live head before merging, and any later head change needs a fresh round (see Exact-Head Validation) |
@@ -261,8 +318,8 @@ The live PR head is authoritative in every round; a sender-declared head is
 context, never evidence:
 
 - The reviewer **MUST** fetch the live PR ref and resolve the actual head
-  commit before reviewing. The reviewed head recorded in the findings
-  packet is taken verbatim from that live resolution, never from the
+  commit before reviewing. The reviewed head in the message and any packet
+  is taken verbatim from that live resolution, never from the
   request.
 - A missing or mismatched `declared_head` **MUST** be recorded and resolved
   through the exact-head fetch before any terminal verdict
@@ -294,8 +351,14 @@ The kernel does not read these fields.
 
 ### Continuation Grants (Auto-Continued Rounds)
 
-By default every reviewer invocation requires explicit human confirmation
-per round. A human may grant a bounded, revocable
+By default every reviewer invocation requires explicit human confirmation.
+A receiver can opt in to [private reviews](autonomy.md#private-reviews)
+in a signed policy. This allows even the first verified `review_request`
+on a listed private PR. Include `conversation_id`, `related_pr`, `repo`,
+`pr` and the intended effects. A human no or hold still wins. Only
+`review_request` starts work under this rule.
+
+A human may separately grant a bounded, revocable
 `approved_thread_continuation` for the approved review thread, with
 `review_request` in its flat scope's `allowed_types`. A fresh in-scope
 same-thread request then auto-invokes the reviewer. List `review_addressed`
@@ -310,8 +373,9 @@ itself never creates standing authority.
 
 The review workflow **MUST** establish the repository and PR from the
 approved thread and validate each request against that identity before
-side effects. The generic gate does not parse `repo`, `pr`, or
-`declared_head`, and does not compare head SHAs. The review skill performs
+side effects. With private reviews enabled the gate also binds `repo` and `pr`
+across threads. Include both on a standalone granted `review_addressed`.
+The gate never compares head SHAs. The review skill performs
 and records the [Exact-Head Validation](#exact-head-validation) checks,
 including missing or mismatched declared heads. An unrelated PR cannot
 inherit review authority merely by reusing the thread identifier.
@@ -343,9 +407,8 @@ scope; historical audit evidence is preserved. See the
 
 ### Round Limits
 
-- **Default maximum rounds**: 2 (aligned with `packet_states.yaml` and `multi_agent_shared_workspace.md`).
-- Projects may configure up to 3 rounds via `max_review_rounds` in project `AGENTS.md`, but the default is 2.
-- Configurable per review via `max_rounds` in the `review_request` body (never above 3) or project-level configuration.
+- New PR review requests default to three rounds. Honor a lower `max_rounds`, project `max_review_rounds` or agreed limit, including existing two-round reviews.
+- Count private policy starts per receiver and base repository/PR across threads and new heads. A third blocking result requires human direction before another review.
 - After reaching the maximum round count without passing the quality gate, the reviewer sends a final `review_feedback` with an escalation note in the body indicating the round limit was reached.
 
 ### Budget Controls
@@ -392,8 +455,8 @@ A round past `max_rounds` runs only on recorded human direction. The
 `review_request` that opens it, and the `review_addressed` that precedes it,
 carry `human_direction`: who sanctioned the round, when, and its scope. The
 sanction covers that round alone; a further round needs a fresh one. A valid
-in-scope continuation grant counts as recorded direction (see Continuation
-Grants).
+in-scope continuation grant counts as recorded direction within the private
+review ceiling. The private rule cannot authorize a fourth round.
 
 ### Risk-Tiered Finding Outcomes (#155)
 
@@ -497,8 +560,9 @@ related_pr: "90"
 subject: "Review: new logging module (#90)"
 body: |
   pr: 90
+  repo: acme/widgets
   branch: claude/jsonl-logging
-  max_rounds: 2
+  max_rounds: 3
   diff_summary: |
     Adds structured JSONL logging to all scripts.
     New file: scripts/logger.py (200 lines).
@@ -519,7 +583,18 @@ created_at_utc: "2026-02-13T09:45:00Z"
 related_pr: "90"
 subject: "Review feedback: round 1 (#90)"
 body: |
-  findings_packet: packets/findings/20260213_logging_gemini_r1.yaml
+  findings:
+    - id: F-001
+      severity: P1
+      blocking: true
+      status: open
+      area: logging
+      file: scripts/logger.py
+      line: 36
+      repro: Write past the configured rotation limit.
+      expected: Rotate the log when it reaches the limit.
+      evidence: Every write appends to the same file indefinitely.
+      recommendation: Add bounded rotation and verify the retained file count.
   validated_head: 2c8e4a6f0b1d3e5a7c9f1b3d5e7a9c1e3f5b7d9a
   round: 1
   blocking_count: 1
@@ -562,6 +637,8 @@ related_pr: "90"
 subject: "Re-review: round 2 (#90)"
 body: |
   pr: 90
+  repo: acme/widgets
+  round: 2
   branch: claude/jsonl-logging
   diff_summary: |
     Round 2 re-review after addressing F-001.
@@ -582,13 +659,8 @@ body: |
   quality_gate_result: pass
   merge_ready: true
   validated_head: 7d1f3b5a9c2e4f6a8b0d2c4e6f8a0b2d4c6e8f0a
-  nits:
-    - nit_id: NIT-001
-      tier: P3
-      summary: "Normalize timeout wording for reviewer budget examples"
-      owner: claude
-      next_action: "Fold into docs cleanup issue"
-      tracking_ref: "#156"
+  findings: []
+  nits: []
 ```
 
-The author may now merge the PR.
+The author may merge once authorized and all required checks pass on this head.

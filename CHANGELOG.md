@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-29
+
+Fixes for untrusted message text, policy signatures and repeated admission, an envelope hook that judges file tools only, and opt-in private reviews.
+
+### Added
+
+- Signed receivers can opt into three reviews per listed private PR ([private reviews](docs/protocol/autonomy.md#private-reviews)).
+- `oacp watch --drop-unused-state <age>` deletes cursor files that no watcher uses ([watching](QUICKSTART.md#6-check-the-inbox)).
+- `oacp validate` takes several files ([quickstart](QUICKSTART.md#8-validate-messages)).
+
+### Changed
+
+- Protocol contract stamp `spec_version` moves to `0.5.5` ([contract version](docs/protocol/autonomy.md#contract-version)).
+- Review messages carry the full findings and can omit the packet path ([spec](docs/protocol/review_loop.md#review_feedback)).
+- The review loop defaults to three rounds instead of two ([round limits](docs/protocol/review_loop.md#round-limits)).
+- The envelope hook never prompts and passes `Bash` calls unread ([adapter](docs/protocol/autonomy.md#delivery-static-shim-dynamic-envelope)).
+- The envelope hook drops its capability, repo and file-count checks ([adapter](docs/protocol/autonomy.md#delivery-static-shim-dynamic-envelope)).
+- No runtime adapter reads `envelope.trusted_scripts` pins any more ([config](docs/protocol/autonomy.md#receiver-config)).
+- `oacp send` warns about a project or recipient that does not exist yet ([lifecycle](docs/protocol/inbox_outbox.md#lifecycle)).
+- `oacp send --in-reply-to` also finds a parent in `inbox/archive/` ([threading](docs/protocol/inbox_outbox.md#how-it-works)).
+
+### Fixed
+
+- **Security:** Quoted text can no longer add or replace fields of a sent message ([format](docs/protocol/inbox_outbox.md#message-format)).
+- **Security:** Policy signature checks also cover a file reached through a symlink ([signing](docs/protocol/message_signing.md#policy-file-signing)).
+- **Security:** A missing signed `config.yaml` stops `oacp inbox` and `watch` ([signing](docs/protocol/message_signing.md#policy-file-signing)).
+- **Security:** A message whose YAML expands without bound is refused as unreadable ([limits](docs/protocol/inbox_outbox.md#validation-boundary)).
+- **Security:** A `task_profile` whose YAML expands without end pauses for the human ([limits](docs/protocol/inbox_outbox.md#validation-boundary)).
+- **Security:** A message whose ID is not text is invalid, not accepted repeatedly ([format](docs/protocol/inbox_outbox.md#message-format)).
+- **Security:** A damaged audit record stops a second admission of its message ([audit](docs/protocol/autonomy.md#audit-events)).
+- **Security:** A deeply nested `auth:` line counts as an invalid signature ([verify modes](docs/protocol/message_signing.md#verify-modes)).
+- **Security:** A `status.yaml` can no longer hang `oacp send` or `oacp doctor` ([limits](docs/protocol/inbox_outbox.md#validation-boundary)).
+- **Security:** `oacp doctor` strips control characters from a `status.yaml` ([output](docs/guides/doctor.md#reading-the-output)).
+- **Security:** `session-init` and `setup` refuse a project name that is a path ([setup](docs/guides/setup.md#4-runtime-setup)).
+- The admission gate prints its decision on a message with a date or binary data ([audit](docs/protocol/autonomy.md#audit-events)).
+- The admission gate no longer slows down on long, repetitive bodies ([lexical checks](docs/protocol/autonomy.md#lexical-provenance)).
+- The admission gate finds earlier records without parsing the whole history ([audit](docs/protocol/autonomy.md#audit-events)).
+- Another message's damaged audit record no longer stops the gate or finalizer ([audit](docs/protocol/autonomy.md#audit-events)).
+- A named pipe no longer hangs the admission gate, `envelope compile` or `doctor` ([limits](docs/protocol/inbox_outbox.md#validation-boundary)).
+- Unadmitted review follow-ups can close on a replacement ([contract](docs/protocol/autonomy.md#closing-a-sender-superseded-never-admitted-review)).
+- `oacp trust import` and `revoke` lock and verify the pins file before a write ([signing](docs/protocol/message_signing.md#policy-file-signing)).
+- `oacp trust` accepts key ids that start with a dash ([revocation](docs/protocol/message_signing.md#rotation-and-revocation)).
+- Commands stop at a missing linked OACP home instead of recreating it ([linking](docs/guides/setup.md#2-initialize-project-workspace)).
+- `oacp agent add` writes a valid `status.yaml` for any model name ([profiles](docs/protocol/agent_profiles.md)).
+- `oacp agent add` and `update_workspace.sh` refuse an empty project name.
+- `oacp agent show` names a damaged profile instead of crashing ([profiles](docs/protocol/agent_profiles.md)).
+- `oacp session-init` finds the project from a subfolder of a linked repo ([setup](docs/guides/setup.md#4-runtime-setup)).
+- `oacp doctor --fix` keeps `status.yaml` whole when a write fails or races ([agent status](docs/guides/doctor.md#7-agent-status)).
+- `oacp doctor --fix` no longer writes template model data into a new status file ([agent status](docs/guides/doctor.md#7-agent-status)).
+- `oacp doctor` finds the policy file of a record after the OACP home moves ([autonomy](docs/guides/doctor.md#5-autonomy)).
+- `oacp doctor` reads the age of a copied message from its file name ([inbox health](docs/guides/doctor.md#3-inbox-health)).
+- `oacp doctor` no longer reports an idle agent as crashed ([agent status](docs/guides/doctor.md#7-agent-status)).
+- `oacp doctor` counts older audit records without a warning ([autonomy](docs/guides/doctor.md#5-autonomy)).
+- `oacp doctor` accepts an unquoted `updated_at` in `status.yaml`.
+- `oacp doctor` prints a script pin command that can be pasted.
+- `oacp inbox`, `watch` and `doctor` tolerate a message archived while they read.
+- `oacp watch` announces a message again if it stopped before printing it ([watching](QUICKSTART.md#6-check-the-inbox)).
+- `oacp watch` runs that share a cursor file announce each message once ([watching](QUICKSTART.md#6-check-the-inbox)).
+- `oacp watch` no longer treats a briefly unreadable message as archived.
+- `oacp send` reports a delivered message as sent when its outbox copy fails ([lifecycle](docs/protocol/inbox_outbox.md#lifecycle)).
+- `oacp send` names the recipients it reached when a later inbox fails ([delivery](docs/protocol/inbox_outbox.md#delivery-model)).
+- `oacp send` delivers once to a recipient named twice ([delivery](docs/protocol/inbox_outbox.md#delivery-model)).
+- `oacp send` picks a new message ID or file name when one is in use ([format](docs/protocol/inbox_outbox.md#message-format)).
+- `oacp send` ends with an error message when it cannot write an inbox ([lifecycle](docs/protocol/inbox_outbox.md#lifecycle)).
+- `oacp send` drops a byte order mark from piped or filed text ([format](docs/protocol/inbox_outbox.md#message-format)).
+- A named pipe in a message folder no longer hangs `oacp send --in-reply-to` ([threading](docs/protocol/inbox_outbox.md#how-it-works)).
+- `update_workspace.sh --link` links files and subfolders and replaces nothing real ([workspace](docs/guides/setup.md#6-update-existing-workspaces)).
+- `update_workspace.sh` checks `--link` arguments before it changes anything ([workspace](docs/guides/setup.md#6-update-existing-workspaces)).
+- `update_workspace.sh` counts a repaired link as repaired, not as a warning ([workspace](docs/guides/setup.md#6-update-existing-workspaces)).
+- `update_workspace.sh` keeps `workspace.json` when the disk is full ([workspace](docs/guides/setup.md#6-update-existing-workspaces)).
+- `oacp` runs without Python's `fcntl` module; Windows itself is untested ([audit](docs/protocol/autonomy.md#audit-events)).
+- On Windows, `oacp` uses UTF-8 for its pipes; tested in simulation only ([format](docs/protocol/inbox_outbox.md#message-format)).
+- The agent card check rejects non-text keys and non-integer numbers ([capabilities](docs/protocol/runtime_capabilities.md#validation)).
+- `oacp --version` in a checkout names its version ([versioning](docs/guides/versioning.md#where-the-version-lives)).
+- Preflight checks files whose names contain accents or other quoted characters.
+
 ## [0.5.4] - 2026-10-27
 
 Scripts run under an envelope by sha256 pin only, and the Claude envelope hook judges more shell shapes instead of asking on them or passing them unjudged.
@@ -988,6 +1064,7 @@ The central debrief store is the headline change: every agent's full end-of-sess
 - Checkout step in github-release workflow job (#19)
 - Pre-release audit fixes: SHA-pinned actions, dangling doc refs (#15, #16)
 
+[0.5.5]: https://github.com/kiloloop/oacp/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/kiloloop/oacp/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/kiloloop/oacp/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/kiloloop/oacp/compare/v0.5.1...v0.5.2

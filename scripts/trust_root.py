@@ -35,8 +35,9 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 _scripts_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(_scripts_dir))
@@ -47,6 +48,7 @@ from message_signing import (  # noqa: E402
     INSTANCE_URN_PREFIX,
     AuthFormatError,
     jwk_thumbprint,
+    split_signed_message,
     validate_agent_urn,
     validate_instance_urn,
     validate_kid,
@@ -125,7 +127,10 @@ def load_catalog(catalog_path: Path) -> Dict[str, Dict[str, Any]]:
     try:
         import yaml  # type: ignore
 
-        loaded = yaml.safe_load(catalog_path.read_text(encoding="utf-8"))
+        from _oacp_yaml import bounded
+
+        loaded = yaml.load(
+            catalog_path.read_text(encoding="utf-8"), Loader=bounded(yaml.SafeLoader))
     except Exception as exc:
         raise TrustRootError(f"cannot read catalog {catalog_path}: {exc}") from exc
     if not isinstance(loaded, dict):
@@ -338,18 +343,31 @@ def _load_pins_authorized(
     an enrolled file with its trailer stripped) raises `TrustRootError` —
     a mutation must never proceed from an unauthorized trust root.
     """
+    return _read_pins_authorized(
+        pins_path, project_dir=project_dir, receiver=receiver
+    )[0]
+
+
+def _read_pins_authorized(
+    pins_path: Path,
+    *,
+    project_dir: Optional[Path] = None,
+    receiver: Optional[str] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], Optional[bytes]]:
+    """The policy-checked pins and the file's bytes (None: no file yet)."""
     pins_path = Path(pins_path)
     if not pins_path.is_file():
-        return {}
+        return {}, None
     target = _resolve_pins_policy_target(project_dir, receiver)
     if target is None:
-        return load_allowed_signers(pins_path)
+        raw = pins_path.read_bytes()
+        return load_allowed_signers(pins_path), raw
     import policy_signing
 
     from message_verify import parse_allowed_signers
 
     try:
-        loaded, _policy_auth, _raw = policy_signing.load_authorized_policy(
+        loaded, _policy_auth, raw = policy_signing.load_authorized_policy(
             pins_path,
             target["home"],
             receiver=receiver,
@@ -358,7 +376,7 @@ def _load_pins_authorized(
         )
     except policy_signing.PolicyAuthError as exc:
         raise TrustRootError(str(exc)) from exc
-    return parse_allowed_signers(loaded, pins_path)
+    return parse_allowed_signers(loaded, pins_path), raw
 
 
 def _resolve_pins_policy_target(
@@ -391,8 +409,12 @@ def prepare_pins_content(
     *,
     project_dir: Optional[Path] = None,
     receiver: Optional[str] = None,
+    signed: bool = False,
 ) -> bytes:
-    """Render a pins document, re-signing it when its target is enrolled.
+    """Render a pins document, signed when its target is enrolled.
+
+    *signed* says that the file it replaces carries a signature: then it is
+    signed again without an enrollment record too.
 
     Policy WRITERS must never strip an enrolled trust file's signature as a
     side effect (verified → unsigned is a downgrade, and the enrollment
@@ -408,7 +430,9 @@ def prepare_pins_content(
         return rendered
     import policy_signing
 
-    if not policy_signing.policy_enrolled(target["home"], target["context"]):
+    if not signed and not policy_signing.policy_enrolled(
+        target["home"], target["context"]
+    ):
         return rendered
     from message_signing import (
         SigningUnavailableError,
@@ -428,8 +452,8 @@ def prepare_pins_content(
         )
     except (SigningUnavailableError, AuthFormatError) as exc:
         raise TrustRootError(
-            f"pins file for receiver {receiver!r} is enrolled for policy "
-            f"signing but cannot be re-signed ({exc}) — refusing to write "
+            f"pins file for receiver {receiver!r} is signed or enrolled for "
+            f"policy signing but cannot be re-signed ({exc}) — refusing to write "
             "an unsigned trust root; make the receiver's signing key "
             "available or re-run `oacp trust sign-policy` after the change"
         ) from exc
@@ -447,6 +471,89 @@ def write_pins(
         pins_path,
         prepare_pins_content(pins, project_dir=project_dir, receiver=receiver),
     )
+
+
+@contextmanager
+def _pins_locks(pins_paths: Iterable[Path]) -> Iterator[None]:
+    """Hold the policy-file lock of every given pins file.
+
+    The same lock as ``oacp trust sign-policy`` takes, held from the read to
+    the replace. Callers already hold the project trust lock, so two of them
+    never wait for each other here. Agents that share one lock file, through
+    a linked folder or file, take it once: flock would wait for itself.
+    """
+    from policy_signing import policy_file_lock
+
+    with ExitStack() as locks:
+        held: Set[Tuple[int, int]] = set()
+        for pins_path in pins_paths:
+            lock_path = pins_path.with_name(pins_path.name + ".lock")
+            try:
+                pins_path.parent.mkdir(parents=True, exist_ok=True)
+                if lock_path.exists() and _file_identity(lock_path) in held:
+                    continue
+                locks.enter_context(policy_file_lock(pins_path))
+                held.add(_file_identity(lock_path))
+            except OSError as exc:
+                raise TrustRootError(f"cannot lock pin file {pins_path}: {exc}") from exc
+        yield
+
+
+def _file_identity(path: Path) -> Tuple[int, int]:
+    status = path.stat()
+    return status.st_dev, status.st_ino
+
+
+def _verified_pins_content(
+    pins: Dict[str, Dict[str, Any]],
+    replaced: Optional[bytes],
+    *,
+    project_dir: Path,
+    receiver: str,
+) -> bytes:
+    """The bytes to write for *pins*, checked the way a reader will check them.
+
+    *replaced* is the file as it was read: one that carries a signature is
+    signed again. Raises `TrustRootError` when the result would not load: the
+    new signature must verify before the file may replace the old one.
+    """
+    import policy_signing
+
+    try:
+        content = prepare_pins_content(
+            pins,
+            project_dir=project_dir,
+            receiver=receiver,
+            signed=replaced is not None
+            and split_signed_message(replaced)[1] is not None,
+        )
+        target = _resolve_pins_policy_target(project_dir, receiver)
+        if target is None:
+            return content
+        check = policy_signing.verify_policy_data(
+            content,
+            target["home"],
+            receiver=receiver,
+            context=target["context"],
+        )
+    except policy_signing.PolicyAuthError as exc:
+        raise TrustRootError(str(exc)) from exc
+    if check["status"] == policy_signing.POLICY_STATUS_INVALID:
+        raise TrustRootError(
+            f"the new pins file for receiver {receiver!r} would not verify "
+            f"({check['reason']}); the file was not written"
+        )
+    return content
+
+
+def _commit_pins(pins_path: Path, content: bytes, expected: Optional[bytes]) -> None:
+    """Replace a pins file whose lock is held and whose content is verified."""
+    from policy_signing import PolicyWriteError, replace_policy_file
+
+    try:
+        replace_policy_file(pins_path, content, expected=expected)
+    except (OSError, PolicyWriteError) as exc:
+        raise TrustRootError(f"cannot write pin file {pins_path}: {exc}") from exc
 
 
 def _atomic_write_bytes(path: Path, content: bytes) -> None:
@@ -536,6 +643,42 @@ def _merge_reserved_columns(
     return changed
 
 
+def _plan_pin(
+    pins_path: Path, entry: Dict[str, Any], *, project_dir: Path, receiver: str
+) -> Tuple[str, Dict[str, Dict[str, Any]], Optional[bytes]]:
+    """What pinning *entry* does to a receiver's pins; nothing is written.
+
+    Returns ``added``, ``updated`` or ``unchanged``, the pins after it and the
+    file's bytes before it. Raises `TrustImportError` when it is refused.
+    """
+    pins, raw = _read_pins_authorized(
+        pins_path, project_dir=project_dir, receiver=receiver
+    )
+    kid = entry["kid"]
+    current = pins.get(kid)
+    if current is None:
+        pins[kid] = {
+            "agent": entry["agent"],
+            "domain": entry["domain"],
+            "instance": entry["instance"],
+            "jwk": entry["jwk"],
+            "status": PIN_STATUS_ACTIVE,
+        }
+        return "added", pins, raw
+    if current.get("status") == PIN_STATUS_REVOKED:
+        raise TrustImportError(
+            f"kid {kid!r} is revoked in {pins_path} — import never reactivates "
+            "a revoked pin; remove the entry manually to re-trust"
+        )
+    if not _entries_equal(current, entry):
+        raise TrustImportError(
+            f"pins already carry kid {kid!r} with different identity — "
+            "refusing to replace; remove the entry manually if it is wrong"
+        )
+    changed = _merge_reserved_columns(current, entry)
+    return ("updated" if changed else "unchanged"), pins, raw
+
+
 def import_public_stub(
     stub_path: Path,
     project_dir: Path,
@@ -556,7 +699,9 @@ def import_public_stub(
     ONE project trust lock (a stable ``.lock`` sibling of the catalog), so
     concurrent imports serialize instead of silently dropping each other's
     entries; atomic replace alone prevents partial files, not lost
-    updates. Within the transaction the catalog is written first; if the
+    updates. The pins file's own policy lock is held as well, from its read
+    to its replace, so ``oacp trust sign-policy`` waits its turn, and only
+    content that verifies is written. The catalog is written first; if the
     pin step then refuses (same-kid conflict, revoked pin), the identity
     stays recorded. That is the intended asymmetry — recording an identity
     is always safe, granting authority is what gets refused.
@@ -603,40 +748,21 @@ def import_public_stub(
         if catalog_only:
             return report
 
-        pins = _load_pins_authorized(
-            pins_path, project_dir=project_dir, receiver=receiver
+        # The first look is without the lock: a pin that is there already
+        # needs no write, and the folder may not be writable.
+        report["pins"], _pins, _raw = _plan_pin(
+            pins_path, entry, project_dir=project_dir, receiver=receiver
         )
-        current = pins.get(kid)
-        if current is None:
-            pins[kid] = {
-                "agent": entry["agent"],
-                "domain": entry["domain"],
-                "instance": entry["instance"],
-                "jwk": entry["jwk"],
-                "status": PIN_STATUS_ACTIVE,
-            }
-            write_pins(
-                pins_path, pins, project_dir=project_dir, receiver=receiver
-            )
-            report["pins"] = "added"
-        elif current.get("status") == PIN_STATUS_REVOKED:
-            raise TrustImportError(
-                f"kid {kid!r} is revoked in {pins_path} — import never reactivates "
-                "a revoked pin; remove the entry manually to re-trust"
-            )
-        elif _entries_equal(current, entry):
-            if _merge_reserved_columns(current, entry):
-                write_pins(
-                    pins_path, pins, project_dir=project_dir, receiver=receiver
+        if report["pins"] != "unchanged":
+            with _pins_locks([pins_path]):
+                report["pins"], pins, raw = _plan_pin(
+                    pins_path, entry, project_dir=project_dir, receiver=receiver
                 )
-                report["pins"] = "updated"
-            else:
-                report["pins"] = "unchanged"
-        else:
-            raise TrustImportError(
-                f"pins already carry kid {kid!r} with different identity — "
-                "refusing to replace; remove the entry manually if it is wrong"
-            )
+                if report["pins"] != "unchanged":
+                    content = _verified_pins_content(
+                        pins, raw, project_dir=project_dir, receiver=receiver
+                    )
+                    _commit_pins(pins_path, content, raw)
     report["pins_path"] = str(pins_path)
     report["receiver"] = receiver
     return report
@@ -675,7 +801,9 @@ def revoke_pin(
     spelling silently fails to revoke the canonical key. This path validates
     the kid's canonical spelling up front, loads pins through the full
     integrity check, and re-emits the whole file canonically, all under the
-    one project trust lock so revokes and imports serialize.
+    one project trust lock so revokes and imports serialize. Every target's
+    policy lock is held from the first read to the last replace, and nothing
+    is written unless every new file verifies.
 
     The jwk stays in place on a revoked entry: the reader re-validates
     retained key material, so a later manual reactivation cannot smuggle a
@@ -707,21 +835,20 @@ def revoke_pin(
         else:
             targets = _agents_with_pins(project_dir)
 
-        # Load, integrity-validate, and fully RENDER every target before
-        # writing any of them: a compromise response that fails must leave
-        # zero pins changed — a partial fleet revocation would leave later
-        # receivers silently trusting the compromised kid behind an error
-        # exit. Rendering up front includes the re-sign of enrolled trust
-        # files, so a missing signing key aborts before the first write.
-        pending: List[Tuple[Path, bytes, str]] = []
+        # Load, integrity-validate, fully RENDER and verify every target
+        # before writing any of them: a compromise response that fails must
+        # leave zero pins changed — a partial fleet revocation would leave
+        # later receivers silently trusting the compromised kid behind an
+        # error exit. Rendering up front includes the re-sign of enrolled
+        # trust files, so a missing signing key aborts before the first write.
+        # The first look picks the files to lock: one that needs no change
+        # needs no lock, and its folder may not be writable.
+        paths: Dict[str, Path] = {}
         for target in targets:
             pins_path = _receiver_pins_path(project_dir, target)
-            if all_receivers and not pins_path.is_file():
-                continue
-            pins = _load_pins_authorized(
+            entry = _load_pins_authorized(
                 pins_path, project_dir=project_dir, receiver=target
-            )
-            entry = pins.get(kid)
+            ).get(kid)
             if entry is None:
                 if all_receivers:
                     continue
@@ -732,15 +859,42 @@ def revoke_pin(
             if entry.get("status") == PIN_STATUS_REVOKED:
                 receivers_report[target] = "unchanged"
                 continue
-            entry["status"] = PIN_STATUS_REVOKED
-            content = prepare_pins_content(
-                pins, project_dir=project_dir, receiver=target
-            )
-            pending.append((pins_path, content, target))
+            paths[target] = pins_path
 
-        for pins_path, content, target in pending:
-            _atomic_write_bytes(pins_path, content)
-            receivers_report[target] = "revoked"
+        with _pins_locks(paths.values()):
+            pending: List[Tuple[str, Path, bytes, Optional[bytes]]] = []
+            for target, pins_path in paths.items():
+                pins, raw = _read_pins_authorized(
+                    pins_path, project_dir=project_dir, receiver=target
+                )
+                entry = pins.get(kid)
+                if entry is None or entry.get("status") == PIN_STATUS_REVOKED:
+                    receivers_report[target] = "unchanged"  # by hand, just now
+                    continue
+                entry["status"] = PIN_STATUS_REVOKED
+                content = _verified_pins_content(
+                    pins, raw, project_dir=project_dir, receiver=target
+                )
+                pending.append((target, pins_path, content, raw))
+
+            # Two agents may share one file through a link: the second then
+            # finds what this loop wrote, not what it read.
+            written: Dict[Path, bytes] = {}
+            for index, (target, pins_path, content, raw) in enumerate(pending):
+                expected = written.get(pins_path.resolve(), raw)
+                try:
+                    _commit_pins(pins_path, content, expected)
+                except TrustRootError as exc:
+                    if len(pending) == 1:
+                        raise
+                    done = ", ".join(row[0] for row in pending[:index]) or "none"
+                    left = ", ".join(row[0] for row in pending[index:])
+                    raise TrustRootError(
+                        f"{exc} — revoked for: {done}; NOT revoked for: "
+                        f"{left}; run the command again"
+                    ) from exc
+                written[pins_path.resolve()] = content
+                receivers_report[target] = "revoked"
 
     if not receivers_report:
         raise TrustRevokeError(
@@ -937,13 +1091,14 @@ def _inbox_has_traffic_from(inbox_dir: Path, agent: Optional[str]) -> bool:
         import yaml  # type: ignore
     except Exception:
         return False
+    from _oacp_yaml import bounded
     from message_verify import (
         read_verified_inbox_message,
         receiver_intake_context,
     )
 
     def _parse(raw: bytes, path: Path) -> Any:
-        return yaml.safe_load(raw.decode("utf-8"))
+        return yaml.load(raw.decode("utf-8"), Loader=bounded(yaml.SafeLoader))
 
     receiver_dir = Path(inbox_dir).parent
     project_dir = receiver_dir.parent.parent

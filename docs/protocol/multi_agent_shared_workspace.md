@@ -46,7 +46,8 @@ template remains in `templates/`.
 - Severity required: `P0`/`P1`/`P2`/`P3`.
 - `blocking` required for each finding.
 - `status` required for each finding (`open`/`fixed`/`wont_fix`).
-- Max asynchronous rounds: 2.
+- Max asynchronous rounds: 2 for this packet workflow.
+- For inbox-based PR reviews, use the [review loop round limits](review_loop.md#round-limits).
 
 ## Quality Gate
 

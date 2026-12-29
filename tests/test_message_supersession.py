@@ -21,8 +21,8 @@ from send_inbox_message import build_message_dict, render_yaml  # noqa: E402
 pytestmark = pytest.mark.skipif(not CRYPTO_AVAILABLE, reason="cryptography unavailable")
 
 
-@pytest.fixture
-def setup(tmp_path):
+@pytest.fixture(params=["review_request", "review_addressed"])
+def setup(tmp_path, request):
     receiver = tmp_path / "projects/demo/agents/reviewer"
     audit = receiver / "audit/autonomy_decisions/original.yaml"
     audit.parent.mkdir(parents=True)
@@ -43,11 +43,16 @@ def setup(tmp_path):
     replacement = inbox / "replacement.yaml"
     replacement.write_bytes(sign_and_append(render_yaml(message).encode(), signers))
     record = {"schema_version": 2, "spec_version": "0.5.2", "receiver": "reviewer", "sender": "author",
-              "message_id": "msg-20260101000000-author-abcd", "message_type": "review_request", "message_sha256": "a" * 64,
+              "message_id": "msg-20260101000000-author-abcd", "message_type": request.param, "message_sha256": "a" * 64,
               "conversation_id": message["conversation_id"], "decision": "paused",
               "created_at_utc": "2026-01-01T00:00:00Z",
               "result": {"final_state": "paused", "completion_kind": "admission_paused",
                          "actual_minutes": None, "actual_files_touched": None, "completed_at_utc": None}}
+    if request.param == "review_addressed":
+        record["reason_codes"] = ["continuation_grant_missing_approval"]
+        record["continuation_grant"] = {
+            "decision": "missing_approval", "reason_codes": record["reason_codes"],
+        }
     audit.write_text(yaml.safe_dump(record))
     return audit, record, replacement, message, signers
 
@@ -64,6 +69,11 @@ def test_signed_replacement_closes_without_admitting_either(setup):
     stored = finalizer.load_audit_strict(audit)
     assert stored["decision"] == "paused"
     assert stored["message_sha256"] == original["message_sha256"]
+    assert {k: v for k, v in stored.items() if k != "result"} == {
+        k: v for k, v in original.items() if k != "result"
+    }
+    for field in ("message_type", "reason_codes", "continuation_grant"):
+        assert stored.get(field) == original.get(field)
     assert stored["result"]["completion_kind"] == "admission_paused"
     assert stored["result"]["final_state"] == "superseded"
     assert "human_outcome" not in stored["result"]
@@ -73,6 +83,64 @@ def test_signed_replacement_closes_without_admitting_either(setup):
     assert finalizer.validate_audit_record(stored) == []
     assert finalizer.sweep_audit_dir(audit.parent)["records"][audit.name] == []
     assert invoke(audit, replacement) == 2
+
+
+@pytest.mark.parametrize("extra", [
+    "".join(f"x{n}: &x{n} [{', '.join([f'*x{n - 1}'] * 10) if n else 'a'}]\n" for n in range(10)),
+    f"related_pr: {'9' * 1001}\n",
+], ids=["aliases", "number"])
+def test_a_signed_replacement_over_the_yaml_limits_closes_nothing(setup, capsys, extra):
+    """A good signature does not help: a trusted sender can send one too."""
+    audit, _, replacement, message, signers = setup
+    before = audit.read_bytes()
+    replacement.write_bytes(sign_and_append((extra + render_yaml(message)).encode(), signers))
+    assert invoke(audit, replacement) == 2
+    assert "not verified and parseable" in capsys.readouterr().err
+    assert audit.read_bytes() == before
+
+
+@pytest.mark.parametrize("grant, reasons", [
+    (None, ["continuation_grant_missing_approval"]),
+    ({"decision": "context_only"}, ["continuation_grant_missing_approval"]),
+    ({"decision": "revoked"}, ["continuation_grant_missing_approval"]),
+    ({"decision": "expired"}, ["continuation_grant_missing_approval"]),
+    ({"decision": "scope_exceeded"}, ["continuation_grant_missing_approval"]),
+    ({"decision": "missing_approval"}, []),
+    ({"decision": "missing_approval"}, "continuation_grant_missing_approval"),
+    ({"decision": "missing_approval"}, 1),
+])
+def test_addressed_closure_requires_missing_approval_verdict(setup, grant, reasons):
+    audit, record, replacement, _, _ = setup
+    record.update(message_type="review_addressed", continuation_grant=grant, reason_codes=reasons)
+    audit.write_text(yaml.safe_dump(record))
+    before = audit.read_bytes()
+    assert invoke(audit, replacement) == 2
+    assert audit.read_bytes() == before
+
+
+def test_archived_replacement_closes_old_pause_without_inventing_work(setup):
+    audit, original, replacement, _, _ = setup
+    archived = replacement.parent / "archive" / replacement.name
+    replacement.rename(archived)
+    assert invoke(audit, archived) == 0
+    stored = finalizer.load_audit_strict(audit)
+    assert stored["result"]["superseded_by_message"]["source_path"] == str(archived)
+    assert stored["result"]["actual_minutes"] is None
+    assert stored["result"]["actual_files_touched"] is None
+    assert stored["decision"] == original["decision"]
+    # Receipts bind an observed snapshot; later retention does not reopen it.
+    archived.unlink()
+    assert finalizer.validate_audit_record(stored) == []
+
+
+@pytest.mark.parametrize("parent", ["msg-20260101000000-author-abcd", "msg-20260101000000-reviewer-1234"])
+def test_replacement_parent_is_not_an_invocation_binding(setup, parent):
+    audit, _, replacement, message, signers = setup
+    # Realistic protocol shape with synthetic identities: either the addressed
+    # message or preceding feedback can be parent; workflow attests invocation.
+    message["parent_message_id"] = parent
+    replacement.write_bytes(sign_and_append(render_yaml(message).encode(), signers))
+    assert invoke(audit, replacement) == 0
 
 
 @pytest.mark.parametrize("change", [
@@ -213,6 +281,12 @@ def test_readback_rejects_forged_receipt_and_work(setup):
     changed = copy.deepcopy(stored)
     changed["result"]["actual_minutes"] = 1
     assert finalizer.validate_audit_record(changed)
+    if stored["message_type"] == "review_addressed":
+        for field, value in [("continuation_grant", {"decision": "context_only"}),
+                             ("reason_codes", [])]:
+            changed = copy.deepcopy(stored)
+            changed[field] = value
+            assert finalizer.validate_audit_record(changed)
 
 
 @pytest.mark.parametrize("extra", [["--superseded-by", "eval-0123456789abcdef"],
@@ -264,7 +338,7 @@ def test_empty_shared_conversation_refused(setup):
 def test_terminal_original_is_archived_before_next_inbox_pass(setup, tmp_path):
     audit, record, replacement, message, signers = setup
     original = replacement.parent / "original.yaml"
-    payload = dict(message, id=record["message_id"])
+    payload = dict(message, id=record["message_id"], type=record["message_type"])
     raw = sign_and_append(render_yaml(payload).encode(), signers)
     original.write_bytes(raw)
     record["message_sha256"] = hashlib.sha256(raw).hexdigest()

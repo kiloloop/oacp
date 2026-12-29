@@ -15,7 +15,7 @@ agents/<agent_name>/dead_letter/    # rejected or failed-delivery evidence
 
 ## Message Format
 
-Messages are YAML files. Filename: `<YYYYMMDDHHMMSS>_<from>_<type>_<rand4>.yaml` — the 4-hex-char random suffix prevents collisions when multiple messages are sent within the same second (a broadcast generates one filename and writes it unchanged to every recipient's inbox and the sender's outbox).
+Messages are YAML files. Filename: `<YYYYMMDDHHMMSS>_<from>_<type>_<rand4>.yaml` — the 4-hex-char random suffix prevents collisions when multiple messages are sent within the same second, and `oacp send` draws again when a name or message ID is already in use (a broadcast generates one filename and writes it unchanged to every recipient's inbox and the sender's outbox).
 
 Example: `20260211143000_codex_task_request_a3f2.yaml`
 
@@ -54,6 +54,10 @@ body: |
     sends_oacp_reply_only: true
     continuation_grants: {}
 ```
+
+The `id` must be text. YAML reads an unquoted `123`, `true` or `2026-02-11` as a
+number, a truth value or a date; without quotes such an ID makes the message
+invalid, because receivers tell a repeated message by the text of its ID.
 
 ### Signed messages (`auth` trailer)
 
@@ -104,7 +108,9 @@ catalog, `oacp trust import`, and key management — are documented in
 See `docs/protocol/review_loop.md` for the full review loop protocol specification.
 
 Review lifecycle admission: by default each `review_request` requires
-explicit human confirmation at the receiver. When receiver config enables
+explicit human confirmation at the receiver. The signed, default-off
+[private review rule](autonomy.md#private-reviews) can start up to three
+rounds per listed private PR. When receiver config enables
 continuation grants, a prior human-approved generic thread grant that lists
 `review_request` may auto-continue in-scope same-thread follow-up rounds —
 see [Continuation Grants](autonomy.md#continuation-grants). The review
@@ -139,6 +145,21 @@ body blocks it consumes (`task_profile`, `continuation_grants`). Standalone
 `oacp validate` does not perform those admission checks: for example, a
 malformed task profile still pauses the gate with `task_profile_unparsable`.
 Review-specific body validation belongs to the review workflow.
+
+Whatever YAML another agent wrote is refused as unreadable when its aliases
+repeat more than about ten times its own length, when it has more than 20,000
+values, when it is nested hundreds of levels deep, or when a reader would make a
+number out of more than 1,000 characters. `oacp inbox`, `oacp watch` and
+`oacp validate` keep plain values as text, so the last limit does not concern
+those. This covers the message, the `task_profile` in its body and an agent's
+`status.yaml`, which is also not read above 1 MiB.
+
+A folder, a named pipe or a device where a message or a `status.yaml` belongs is
+an error; no reader waits for the other end of a pipe.
+
+A `task_profile` over a limit pauses the gate with `task_profile_unparsable`. If
+its aliases or numbers are too much only because of `expected_pauses`, that field
+is ignored with a warning instead. Its values and levels still count.
 
 ## Type-Specific Body Schemas
 
@@ -330,7 +351,8 @@ Full receiver policy and audit rules are in
 
 1. Sender creates message YAML.
 2. Sender writes to `agents/<recipient>/inbox/<filename>.yaml`.
-3. Sender copies to their own `agents/<sender>/outbox/<filename>.yaml`.
+3. Sender copies to their own `agents/<sender>/outbox/<filename>.yaml`. If only
+   this copy fails, the message counts as sent.
 4. Recipient reads from inbox when polling or at session start.
 5. Recipient evaluates receiver acceptance policy. In `always_pause`, the
    message waits for human confirmation. In `auto_review`, the receiver may
@@ -400,7 +422,7 @@ Agents can maintain continuity across handoffs and multi-step exchanges using op
 ### How It Works
 
 1. **Starting a conversation**: When a parent-less `oacp send` omits `conversation_id`, the CLI generates and stamps one (e.g., `conv-20260211-codex-000137`); an explicit value is preserved.
-2. **Continuing a conversation**: Subsequent messages in the same thread reuse the same `conversation_id` and set `parent_message_id` to the `id` of the message being replied to.
+2. **Continuing a conversation**: Subsequent messages in the same thread reuse the same `conversation_id` and set `parent_message_id` to the `id` of the message being replied to. `oacp send --in-reply-to <id>` does both: it looks for that message in the sender's inbox, `inbox/archive/` and outbox.
 3. **Handoff messages**: When handing off work (`type: handoff`), the sender SHOULD include `conversation_id` and `context_keys` so the receiving agent can pick up without re-reading the full history.
 4. **Context keys**: A concise summary of decisions made, artifacts produced, and open questions from the prior conversation. This avoids the anti-pattern of forwarding raw conversation transcripts.
 
@@ -445,7 +467,7 @@ The `to` field accepts a **string** (single recipient) or a **list of strings** 
 
 ### Delivery Model
 
-- **Inbox**: One copy of the message is written to each recipient's inbox.
+- **Inbox**: One copy of the message is written to each recipient's inbox; a recipient named twice counts once, and an inbox that two names lead to gets one copy. If one of them cannot be written, `oacp send` stops with an error that names the recipients it had reached.
 - **Outbox**: A single copy is written to the sender's outbox, with the full recipient list in the `to` field.
 
 ### Example
@@ -537,6 +559,6 @@ context_keys: |
 
 - **One message per file.** Do not append to existing files.
 - **Inbox is write-once for senders.** Only the inbox owner deletes from it.
-- **Do not replace findings packets with inbox text.** Use `packets/findings/` for full QA feedback; use `follow_up` only to track deferred non-blocking items after findings are recorded.
-- **Keep messages small.** If the content is long, reference a packet or file path instead.
+- **Send full review findings in the message.** The [review body](review_loop.md#review_feedback) is authoritative. A findings packet is optional. Use `follow_up` for deferred work.
+- **Keep messages small.** Link other large artifacts. Never truncate review evidence to meet the message limit.
 - **Priority P0 = urgent.** If you drop a P0 message, also use an out-of-band channel (Telegram, etc.) to alert the recipient.

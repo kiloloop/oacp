@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -753,6 +754,29 @@ class TestBoundedRead(unittest.TestCase):
         result = verify_message(raw, {})
         self.assertEqual(result["status"], STATUS_INVALID)
         self.assertIn("size bound", result["reason"])
+
+    def test_read_message_bounded_refuses_what_is_not_a_file(self) -> None:
+        # A folder or a named pipe called like a message. Opening the pipe must
+        # not wait for its other end, and no refusal may keep a handle open.
+        folder = self.dir / "folder.yaml"
+        folder.mkdir()
+        refused = [folder]
+        if hasattr(os, "mkfifo"):
+            pipe = self.dir / "pipe.yaml"
+            os.mkfifo(pipe)
+            refused.append(pipe)
+
+        def next_free_handle() -> int:
+            handle = os.open(os.devnull, os.O_RDONLY)
+            os.close(handle)
+            return handle
+
+        before = next_free_handle()
+        for path in refused:
+            with self.subTest(path=path.name):
+                with self.assertRaisesRegex(OSError, "not a regular file"):
+                    message_verify.read_message_bounded(path)
+        self.assertEqual(before, next_free_handle())
 
     def test_cli_oversized_file_is_invalid_via_bounded_read(self) -> None:
         # CLI wiring regression: main() reads through read_message_bounded,

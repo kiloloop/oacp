@@ -139,11 +139,17 @@ def _sign_targets(
         policy_file_lock,
         record_policy_enrollment,
         replace_policy_file,
+        require_signable_location,
         signed_policy_bytes,
         verify_policy_data,
     )
 
     reports: List[Dict[str, Any]] = []
+    for path, kind in targets:
+        try:
+            require_signable_location(path, home, policy_context(project, agent, kind))
+        except PolicyWriteError as exc:
+            return reports, str(exc)
     for path, kind in targets:
         context = policy_context(project, agent, kind)
         with policy_file_lock(path):
@@ -300,6 +306,7 @@ def _cmd_pin_script(args: argparse.Namespace) -> int:
         policy_file_lock,
         record_policy_enrollment,
         replace_policy_file,
+        require_signable_location,
         signed_policy_bytes,
         verify_policy_data,
     )
@@ -383,6 +390,11 @@ def _cmd_pin_script(args: argparse.Namespace) -> int:
                 print(f"ERROR: {project}: {exc}", file=sys.stderr)
                 return 1
             if signers is not None:
+                try:
+                    require_signable_location(config_path, home, context)
+                except PolicyWriteError as exc:
+                    print(f"ERROR: {project}: {exc}", file=sys.stderr)
+                    return 1
                 candidate, _resigned = signed_policy_bytes(
                     new_text.encode("utf-8"), signers, context=context
                 )
@@ -459,6 +471,28 @@ def _cmd_pin_script(args: argparse.Namespace) -> int:
             )
             print(f"  config: {report['path']}")
     return 0
+
+
+# One key id in 64 starts with a dash, and a key that was stolen has to be
+# revoked whatever its id looks like.
+_DASHED_KID_RE = re.compile(r"-[A-Za-z0-9_-]{42}")
+_DASHED_STUB_RE = re.compile(r"-[A-Za-z0-9_-]{42}\.pub\.json")
+
+
+def _shield_key_ids(argv: Sequence[str]) -> List[str]:
+    """*argv* with every key id where argparse cannot take it for an option."""
+    given = list(argv)
+    end = given.index("--") if "--" in given else len(given)
+    options: List[str] = []
+    ids = given[end + 1:]  # argparse takes nothing behind `--` for an option
+    for word in given[:end]:
+        if not _DASHED_KID_RE.fullmatch(word):
+            options.append("./" + word if _DASHED_STUB_RE.fullmatch(word) else word)
+        elif options and options[-1] == "--kid":
+            options[-1] = f"--kid={word}"
+        else:
+            ids.append(word)
+    return [*options, "--", *ids] if ids else options
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -550,7 +584,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pin.add_argument("--oacp-dir", default=None, help="Override OACP home directory")
     pin.add_argument("--json", action="store_true", dest="json_output")
 
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = parser.parse_args(_shield_key_ids(sys.argv[1:] if argv is None else argv))
 
     if args.command == "pin-script":
         return _cmd_pin_script(args)
