@@ -31,7 +31,8 @@ target records it in the machine-local enrollment registry
 anchor, deliberately outside every project workspace). Once enrolled, a
 policy file that shows up without a verifiable signature — trailer stripped,
 or crypto unavailable — is INVALID, not "unsigned": stripping a signature is
-tampering, never a downgrade back to bootstrap.
+tampering, never a downgrade back to bootstrap. The same holds for an enrolled
+target whose path leads to another file through a symlink.
 
 Verification outcomes (the load contract):
 
@@ -77,6 +78,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -128,6 +130,9 @@ POLICY_OACP_CLAIM = "policy"
 # allocated before it is refused.
 MAX_POLICY_BYTES = 1_048_576
 
+# Linux follows at most 40 links in one path, macOS 32.
+MAX_SYMLINKS = 40
+
 KEYS_DIRNAME = "keys"
 PUBLIC_STUB_GLOB = "*/*/*/*.pub.json"
 ENROLLMENT_FILENAME = "policy_enrollment.json"
@@ -152,6 +157,69 @@ def policy_context(project: str, receiver: str, kind: str) -> Dict[str, str]:
     return {"project": project, "receiver": receiver, "kind": kind}
 
 
+class DisplacedPolicyContext(Dict[str, str]):
+    """The context of an enrolled target whose path leads to another file.
+
+    `verify_policy_bytes` answers ``invalid`` for it, whatever the file says.
+    A renamed project behind a link of its old name is refused as well: it
+    cannot be told from a link to some other project of the same agent.
+    """
+
+    def __init__(self, named: Dict[str, str], leads_to: Path) -> None:
+        super().__init__(named)
+        self.leads_to = leads_to
+
+
+def _path_spellings(path: Path) -> Iterator[Path]:
+    """Yield the absolute *path*, then its name after each symlink on it.
+
+    Links are followed one at a time, as the system does when it opens the
+    file. A chain longer than any system follows ends the walk: such a path
+    cannot be opened.
+    """
+    path = Path(path).absolute()
+    yield path
+    done = Path(path.anchor)
+    todo = list(path.parts[1:])
+    links = 0
+    while todo:
+        part = todo.pop(0)
+        if part == "..":
+            done = done.parent
+        else:
+            try:
+                target = Path(os.readlink(done / part))
+            except (OSError, ValueError):  # not a link
+                done = done / part
+                continue
+            links += 1
+            if links > MAX_SYMLINKS:
+                return
+            if target.is_absolute():
+                done = Path(target.anchor)
+                todo[:0] = target.parts[1:]
+            else:
+                todo[:0] = target.parts
+        yield done.joinpath(*todo)
+
+
+def _named_policy_context(
+    path: Path, projects_dir: Path, *, receiver: str, kind: str
+) -> Optional[Dict[str, str]]:
+    """The target that *path* names as it is spelled, or None.
+
+    *projects_dir* is already resolved. The part of *path* above the project
+    may name that directory in any way; nothing below it is resolved.
+    """
+    tail = ("agents", receiver) + _POLICY_KIND_RELPATHS[kind]
+    if path.parts[-len(tail):] != tail:
+        return None
+    project_dir = path.parents[len(tail) - 1]
+    if not project_dir.name or project_dir.parent.resolve() != projects_dir:
+        return None
+    return policy_context(project_dir.name, receiver, kind)
+
+
 def derive_policy_context(
     path: Path, oacp_home: Path, *, receiver: str, kind: str
 ) -> Optional[Dict[str, str]]:
@@ -161,25 +229,29 @@ def derive_policy_context(
     ``$OACP_HOME/projects/<project>/agents/<receiver>/<kind relpath>`` —
     a signed policy at an underivable location cannot have its binding
     confirmed and therefore never verifies.
+
+    The location is where the file really is, all symlinks followed. A path
+    that names an enrolled target on the way, and then leads elsewhere, gets
+    a `DisplacedPolicyContext`.
     """
-    expected_tail = _POLICY_KIND_RELPATHS.get(kind)
-    if expected_tail is None:
+    if kind not in _POLICY_KIND_RELPATHS:
         raise ValueError(f"unknown policy kind: {kind!r}")
-    try:
-        rel = Path(path).resolve().relative_to(
-            (Path(oacp_home).expanduser() / "projects").resolve()
+    projects_dir = (Path(oacp_home).expanduser() / "projects").resolve()
+    location = Path(path).resolve()
+    actual = _named_policy_context(
+        location, projects_dir, receiver=receiver, kind=kind
+    )
+    for spelling in _path_spellings(path):
+        named = _named_policy_context(
+            spelling, projects_dir, receiver=receiver, kind=kind
         )
-    except ValueError:
-        return None
-    parts = rel.parts
-    if (
-        len(parts) == 3 + len(expected_tail)
-        and parts[1] == "agents"
-        and parts[2] == receiver
-        and parts[3:] == expected_tail
-    ):
-        return policy_context(parts[0], receiver, kind)
-    return None
+        if (
+            named is not None
+            and named != actual
+            and policy_enrolled(oacp_home, named)
+        ):
+            return DisplacedPolicyContext(named, location)
+    return actual
 
 
 # ---------------------------------------------------------------------------
@@ -194,11 +266,30 @@ def _enrollment_key(context: Dict[str, str]) -> str:
     return "/".join(context[key] for key in POLICY_CONTEXT_KEYS)
 
 
+def _is_absent(path: Path) -> bool:
+    """True when nothing is at *path*, False for a regular file.
+
+    Raises OSError for anything else: a folder that denies the look, a link
+    that leads nowhere, another kind of entry. ``Path.is_file()`` answers
+    False for all of them, as if there were nothing.
+    """
+    try:
+        regular = stat.S_ISREG(path.stat().st_mode)
+    except FileNotFoundError:
+        for entry in (path.parent, path):
+            if entry.is_symlink() and not entry.exists():
+                raise OSError(f"{entry} is a link that leads nowhere") from None
+        return True
+    if not regular:
+        raise OSError(f"{path} is not a regular file")
+    return False
+
+
 def _load_enrollment(oacp_home: Path) -> Dict[str, Any]:
     path = _enrollment_path(oacp_home)
-    if not path.is_file():
-        return {"version": ENROLLMENT_VERSION, "enrolled": {}}
     try:
+        if _is_absent(path):
+            return {"version": ENROLLMENT_VERSION, "enrolled": {}}
         loaded = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         # An unreadable registry must not silently un-enroll everything —
@@ -230,11 +321,7 @@ def record_policy_enrollment(
     path = _enrollment_path(oacp_home)
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked_audit(path):
-        registry = (
-            _load_enrollment(oacp_home)
-            if path.is_file()
-            else {"version": ENROLLMENT_VERSION, "enrolled": {}}
-        )
+        registry = _load_enrollment(oacp_home)
         entry = registry["enrolled"].get(_enrollment_key(context))
         if entry is None:
             registry["enrolled"][_enrollment_key(context)] = {
@@ -388,6 +475,16 @@ def verify_policy_bytes(
         result["status"] = POLICY_STATUS_INVALID
         result["reason"] = f"policy file exceeds size bound ({MAX_POLICY_BYTES} bytes)"
         return result
+    if isinstance(context, DisplacedPolicyContext):
+        result["status"] = POLICY_STATUS_INVALID
+        result["reason"] = (
+            f"policy target {context['project']}/{context['receiver']} is "
+            "enrolled for signing but a symlink on its path leads to another "
+            f"file, {context.leads_to} — if the project was renamed, use its "
+            "new name; otherwise check that file and put the right one in "
+            "place of the link"
+        )
+        return result
     state, prefix, auth_value = _classify_policy_trailer(raw)
     if state == "absent":
         if enrolled:
@@ -536,6 +633,40 @@ def require_policy_authorized(policy_auth: Dict[str, Any], path: Path) -> None:
         )
 
 
+def require_absence_authorized(
+    path: Path,
+    oacp_home: Path,
+    *,
+    receiver: str,
+    kind: str,
+    project: Optional[str] = None,
+) -> None:
+    """Fail-closed guard for a policy file that is not there.
+
+    A target that was never enrolled may have no file. Once it is enrolled,
+    a missing file is a missing signature, so this raises `PolicyAuthError`
+    where a loader would otherwise fall back to its defaults. It raises too
+    when the registry is there and cannot be read.
+    """
+    try:
+        targets = [
+            derive_policy_context(path, oacp_home, receiver=receiver, kind=kind)
+        ]
+        if project is not None:
+            targets.append(policy_context(project, receiver, kind))
+        enrolled = any(policy_enrolled(oacp_home, target) for target in targets)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a link loop, Python < 3.13
+        raise PolicyAuthError(
+            f"policy file {path} is missing, and whether it is enrolled for "
+            f"signing cannot be told: {exc}"
+        ) from exc
+    if enrolled:
+        raise PolicyAuthError(
+            f"policy file {path} is missing but enrolled for signing — put it "
+            "back and re-sign it with `oacp trust sign-policy`"
+        )
+
+
 def load_authorized_policy(
     path: Path,
     oacp_home: Path,
@@ -560,11 +691,10 @@ def load_authorized_policy(
     if on_invalid not in ("raise", "return"):
         raise ValueError(f"unknown on_invalid mode: {on_invalid!r}")
     path = Path(path)
-    context = (
-        policy_context(project, receiver, kind)
-        if project is not None
-        else derive_policy_context(path, oacp_home, receiver=receiver, kind=kind)
-    )
+    context = derive_policy_context(path, oacp_home, receiver=receiver, kind=kind)
+    # A named project decides whose policy this must be, not where it may lie.
+    if project is not None and not isinstance(context, DisplacedPolicyContext):
+        context = policy_context(project, receiver, kind)
     raw = read_policy_bounded(path)
     policy_auth = verify_policy_data(
         raw, oacp_home, receiver=receiver, context=context
@@ -588,6 +718,31 @@ def load_authorized_policy(
 
 class PolicyWriteError(RuntimeError):
     """A policy-file write refused before any byte reached the file."""
+
+
+def require_signable_location(
+    path: Path, oacp_home: Path, context: Dict[str, str]
+) -> None:
+    """Refuse to sign a policy that every reader would then refuse.
+
+    That is one whose folder is reached through a symlink below projects/. A
+    link in place of the file itself is fine: the signed file replaces it.
+    """
+    location = Path(path).parent.resolve() / Path(path).name
+    projects_dir = (Path(oacp_home).expanduser() / "projects").resolve()
+    actual = _named_policy_context(
+        location,
+        projects_dir,
+        receiver=context["receiver"],
+        kind=context["kind"],
+    )
+    if actual != context:
+        raise PolicyWriteError(
+            f"{path} is reached through a symlink and really is {location}; "
+            "a signed policy is refused there, so nothing was written — if the "
+            "project was renamed, use its new name, otherwise put the real "
+            "folder in place of the link"
+        )
 
 
 @contextmanager
@@ -637,22 +792,23 @@ def signed_policy_bytes(
 
 
 def _require_unchanged(path: Path, expected: Optional[bytes]) -> None:
-    if expected is not None and path.read_bytes() != expected:
+    current = path.read_bytes() if expected is not None or path.exists() else None
+    if current != expected:
         raise PolicyWriteError(
             f"{path} changed underneath this write; nothing was written — re-run"
         )
 
 
 def replace_policy_file(
-    path: Path, content: bytes, *, expected: Optional[bytes] = None
+    path: Path, content: bytes, *, expected: Optional[bytes]
 ) -> None:
     """Replace one policy file in a single atomic step, preserving its mode.
 
     The caller holds `policy_file_lock` and has verified *content*; the
     loaders' bound applies here too (a candidate over ``MAX_POLICY_BYTES``
-    is refused, since no reader could load it). With *expected*, the file's
-    bytes must still be the snapshot the caller planned from, checked once
-    before staging and again at the commit boundary — after the staged
+    is refused, since no reader could load it). The file must still hold
+    *expected*, the bytes the caller planned from (None: there was no file),
+    checked once before staging and again at the commit boundary — after the staged
     candidate is durable, immediately before the replace — so an editor
     that bypassed the lock is refused when either check sees its write.
     That is best-effort detection, not compare-and-swap: a portable
@@ -677,10 +833,10 @@ def replace_policy_file(
             suffix=".policy.tmp",
             delete=False,
         ) as handle:
+            temp_path = Path(handle.name)
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-            temp_path = Path(handle.name)
         if mode is not None:
             os.chmod(temp_path, mode)
         _require_unchanged(path, expected)

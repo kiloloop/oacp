@@ -102,6 +102,20 @@ def test_nonregular_paths_do_not_stall_stream(tmp_path):
     assert all(row["read_error"] and row["payload_sha256"] is None for row in rows[1:-1])
 
 
+def test_a_path_is_opened_as_it_is_written(tmp_path):
+    message = tmp_path / "message.yaml"
+    message.write_text("from: author\n")
+    paths = [f"{message}{end}" for end in ("", "/", "/.", "")]
+    result = subprocess.run(
+        [sys.executable, str(Path(message_verify.__file__)), "--batch"],
+        input="\n".join(paths), text=True, capture_output=True, timeout=5,
+    )
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [row["path"] for row in rows] == paths
+    assert [row["status"] for row in rows] == ["unsigned", "invalid", "invalid", "unsigned"]
+    assert [bool(row.get("read_error")) for row in rows] == [False, True, True, False]
+
+
 @pytest.mark.skipif(not message_verify.CRYPTO_AVAILABLE, reason="crypto unavailable")
 def test_signed_batch_has_no_per_message_state_leak(tmp_path, monkeypatch, capsys):
     import yaml

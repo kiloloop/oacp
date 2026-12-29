@@ -744,6 +744,25 @@ class TestAgentShow(unittest.TestCase):
             self.assertIsInstance(parsed, dict)
             self.assertEqual(len(parsed["skills"]), 1)
 
+    def test_show_damaged_profile_is_an_error_message(self) -> None:
+        for content in (b"a: [", b"- x\n", b"\xff\xfe", b"since: 2026-02-30\n"):
+            for project in (None, "demo"):
+                with self.subTest(content=content, project=project):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        path = (
+                            root / "agents" / "alice" / "profile.yaml" if project is None
+                            else root / "projects" / project / "agents" / "alice"
+                            / "agent_card.yaml"
+                        )
+                        path.parent.mkdir(parents=True)
+                        path.write_bytes(content)
+                        args = _make_args(name="alice", project=project)
+                        code, stderr = _capture_stderr(cmd_show, args, root)
+                        self.assertEqual(code, 1)
+                        self.assertTrue(stderr.startswith("Error: "), stderr)
+                        self.assertIn(str(path), stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

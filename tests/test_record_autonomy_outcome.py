@@ -699,9 +699,9 @@ def test_cli_locks_the_read_modify_write_sequence(
     real_load = outcome_recorder._load_mapping
     real_write = outcome_recorder.atomic_replace_yaml
 
-    # The lock now lives in the shared stable-audit-lock helper
-    # (_oacp_constants.locked_audit), which imports fcntl at call time —
-    # patching the fcntl module intercepts it.
+    # The lock lives in the shared stable-audit-lock helper
+    # (_oacp_constants.locked_audit), which calls flock as an attribute of the
+    # fcntl module — patching the module intercepts it.
     import fcntl
 
     def fake_flock(_fd: int, operation: int) -> None:

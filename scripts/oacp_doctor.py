@@ -23,13 +23,17 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -41,11 +45,13 @@ from _oacp_constants import (
     REPO_SLUG_RE,
     existing_agent_names,
     validate_project_name,
+    _copy_file_access,
     _template_path,
     is_agent_dir,
     utc_now_iso,
 )
 from agent_profile import discover_project_memberships
+from message_verify import read_status_bounded
 
 DoctorRunner = Callable[[Sequence[str]], Tuple[int, str]]
 WhichFn = Callable[[str], Optional[str]]
@@ -72,9 +78,20 @@ AUTONOMY_THRESHOLD_POLICY_KEYS = {
 }
 AUTONOMY_POLICY_ACTIONS = {"pause"}
 AUTONOMY_EXTERNAL_SIDE_EFFECT_ACTIONS = {"pause", "allow_pr_artifacts", "allow"}
+# Findings that only say what an older version did not record or named
+# differently: counted, not warned about. A lost human decision
+# (admission_outcome_replaced_by_checkpoint_clear) is not one of them.
+HARMLESS_AUDIT_ADVISORIES = {
+    "legacy_born_done_unfinalized",
+    "noncanonical_checkpoint_axis",
+    "terminal_missing_actuals",
+    "terminal_missing_work_started_at",
+}
 STALE_STATUS_HOURS = 1
 STALE_INBOX_HOURS = 24
 YAML_EXTENSIONS = {".yaml", ".yml"}
+# <YYYYMMDDHHMMSS>_<from>_..., also as 20260102T0304Z_ or 20260102T030405Z_
+MESSAGE_NAME_TIME_RE = re.compile(r"([0-9]{8})T?([0-9]{4})([0-9]{2})?Z?_")
 
 
 class Severity(Enum):
@@ -158,6 +175,32 @@ def _try_yaml_import() -> Optional[Any]:
         return yaml
     except ImportError:
         return None
+
+
+def _bounded_loader() -> Optional[Callable[[str], Any]]:
+    """Reads YAML that other agents wrote, or None without PyYAML."""
+    yaml_mod = _try_yaml_import()
+    if yaml_mod is None:
+        return None
+    from _oacp_yaml import bounded
+
+    return lambda text: yaml_mod.load(text, Loader=bounded(yaml_mod.SafeLoader))
+
+
+def _parse_utc(value: Any) -> dt.datetime:
+    """A protocol timestamp; YAML has already parsed one without quotes.
+
+    Raises ValueError when it is not a UTC time in whole seconds.
+    """
+    if (
+        isinstance(value, dt.datetime)
+        and value.utcoffset() == dt.timedelta(0)
+        and not value.microsecond
+    ):
+        return value
+    return dt.datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=dt.timezone.utc
+    )
 
 
 # ── Category 1: Environment ──────────────────────────────────────────────
@@ -302,6 +345,25 @@ def check_workspace(project_dir: Path) -> DoctorCategory:
 # ── Category 3: Inbox Health ─────────────────────────────────────────────
 
 
+def _message_time(path: Path) -> dt.datetime:
+    """When a message was sent, or when its file was written if that is earlier.
+
+    A copied or synced file is younger than its message. The time comes from
+    the file name: doctor doesn't verify messages, so it doesn't parse them.
+    """
+    written = dt.datetime.fromtimestamp(path.stat().st_mtime, tz=dt.timezone.utc)
+    named = MESSAGE_NAME_TIME_RE.match(path.name)
+    if named:
+        try:
+            sent = dt.datetime.strptime(
+                f"{named[1]}{named[2]}{named[3] or '00'}", "%Y%m%d%H%M%S"
+            ).replace(tzinfo=dt.timezone.utc)
+        except ValueError:
+            return written
+        return min(sent, written)
+    return written
+
+
 def _count_inbox_messages(inbox_dir: Path) -> Tuple[int, Optional[dt.datetime]]:
     """Count messages and find the oldest timestamp."""
     count = 0
@@ -310,10 +372,13 @@ def _count_inbox_messages(inbox_dir: Path) -> Tuple[int, Optional[dt.datetime]]:
         return 0, None
     for f in inbox_dir.iterdir():
         if f.is_file() and f.suffix in YAML_EXTENSIONS:
+            try:
+                sent = _message_time(f)
+            except FileNotFoundError:
+                continue  # archived since the folder was listed
             count += 1
-            mtime = dt.datetime.fromtimestamp(f.stat().st_mtime, tz=dt.timezone.utc)
-            if oldest is None or mtime < oldest:
-                oldest = mtime
+            if oldest is None or sent < oldest:
+                oldest = sent
     return count, oldest
 
 
@@ -387,9 +452,7 @@ def check_schemas(
 
     loader = yaml_loader
     if loader is None:
-        yaml_mod = _try_yaml_import()
-        if yaml_mod is not None:
-            loader = yaml_mod.safe_load
+        loader = _bounded_loader()
 
     if loader is None:
         cat.results.append(DoctorResult(
@@ -439,7 +502,7 @@ def check_schemas(
                 continue
             agent_name = agent_dir.name
             try:
-                data = loader(status_file.read_text(encoding="utf-8"))
+                data = loader(read_status_bounded(status_file))
                 errs = _validate_status_data(data, agent_name)
                 if errs:
                     cat.results.append(DoctorResult(
@@ -495,7 +558,7 @@ def _validate_status_data(data: Any, agent_name: str) -> List[str]:
     updated_at = data.get("updated_at")
     if updated_at is not None:
         try:
-            dt.datetime.strptime(str(updated_at), "%Y-%m-%dT%H:%M:%SZ")
+            _parse_utc(updated_at)
         except ValueError:
             errors.append(f"updated_at '{updated_at}' is not valid ISO 8601 UTC")
 
@@ -590,6 +653,9 @@ def validate_autonomy_config_data(data: Any) -> List[str]:
             "autonomy.trusted_senders is not supported; sender trust is messenger-bound"
         )
 
+    if not isinstance(autonomy.get("allow_private_reviews", False), bool):
+        errors.append("autonomy.allow_private_reviews must be a boolean")
+
     private_repos = autonomy.get("private_repo_allowlist", [])
     if private_repos is None:
         private_repos = []
@@ -615,15 +681,16 @@ def validate_autonomy_config_data(data: Any) -> List[str]:
     return errors
 
 
-def _trusted_script_results(agent_name: str, data: Any) -> List[DoctorResult]:
+def _trusted_script_results(
+    project: str, agent_name: str, data: Any
+) -> List[DoctorResult]:
     """Diagnose the receiver's ``envelope.trusted_scripts`` block.
 
     A malformed entry is an error (the compiler fails the envelope closed on
     it); a pinned file that is missing, unreadable or no longer hashes to
-    its pin is a warning (the runtime adapter asks on every run until the
-    pin is refreshed with ``oacp trust pin-script``). An absent block adds
-    nothing. Doctor diagnoses; the compiler and the adapter are the
-    enforcement.
+    its pin is a warning (refresh the pin with ``oacp trust pin-script``).
+    An absent block adds nothing. Doctor diagnoses; the compiler validates
+    the block, and no runtime adapter consults a pin.
     """
     if not isinstance(data, dict) or data.get("envelope") is None:
         return []
@@ -644,15 +711,23 @@ def _trusted_script_results(agent_name: str, data: Any) -> List[DoctorResult]:
             severity=Severity.error,
             message=f"{name} — {exc}",
             fix_hint=(
-                "Fix the entry, then re-sign: oacp trust sign-policy "
-                f"--project <name> --agent {agent_name}"
+                "Fix the entry, then re-sign: "
+                + shlex.join([
+                    "oacp", "trust", "sign-policy",
+                    "--project", project, "--agent", agent_name,
+                ])
             ),
         )]
     findings: List[DoctorResult] = []
     current = 0
     for pin in pins:
         label = f"{name}[{pin['path']}]"
-        repin = f"oacp trust pin-script {pin['path']} --project <name> --agent {agent_name}"
+        # A new pin replaces the list of names, so each one has to be given again.
+        repin = shlex.join([
+            "oacp", "trust", "pin-script", pin["path"],
+            "--project", project, "--agent", agent_name,
+            *(part for name in pin["env"] for part in ("--env", name)),
+        ])
         path = Path(os.path.expanduser(pin["path"]))
         if not path.is_file():
             findings.append(DoctorResult(
@@ -677,7 +752,7 @@ def _trusted_script_results(agent_name: str, data: Any) -> List[DoctorResult]:
                 severity=Severity.warn,
                 message=(
                     f"{name} — stale pin: {pin['path']} no longer matches its "
-                    "sha256; the adapter asks on every run"
+                    "sha256"
                 ),
                 fix_hint=f"Review the change, then re-pin: {repin}",
             ))
@@ -689,6 +764,22 @@ def _trusted_script_results(agent_name: str, data: Any) -> List[DoctorResult]:
         message=f"{name} — {current} of {len(pins)} pin(s) current",
     )
     return [summary, *findings]
+
+
+def _policy_file_exists(project_dir: Path, policy_path: str) -> bool:
+    """Whether a decision record's policy file is there, also after a move.
+
+    The record names the file as it was called then. When the OACP home has
+    moved, the same file is below this project.
+    """
+    if (project_dir / policy_path).is_file():
+        return True
+    parts = Path(policy_path).parts
+    return any(
+        parts[index:index + 2] == ("projects", project_dir.name)
+        and project_dir.joinpath(*parts[index + 2:]).is_file()
+        for index in range(len(parts) - 2)
+    )
 
 
 def check_autonomy(
@@ -703,9 +794,7 @@ def check_autonomy(
 
     loader = yaml_loader
     if loader is None:
-        yaml_mod = _try_yaml_import()
-        if yaml_mod is not None:
-            loader = yaml_mod.safe_load
+        loader = _bounded_loader()
 
     for agent_dir in sorted(agents_dir.iterdir()):
         if not is_agent_dir(agent_dir):
@@ -765,7 +854,7 @@ def check_autonomy(
                         f"{agent_name}/config.yaml — valid{autonomy_suffix}"
                     ),
                 ))
-                cat.results.extend(_trusted_script_results(agent_name, data))
+                cat.results.extend(_trusted_script_results(project_dir.name, agent_name, data))
 
         # Policy-file authorization status: doctor diagnoses, the
         # authorized loaders are the enforcement. An invalid signature is
@@ -843,6 +932,8 @@ def check_autonomy(
         orphaned: List[str] = []
         if audit_dir.is_dir() and loader is not None:
             for event_file in sorted(audit_dir.glob("*.yaml")):
+                if not event_file.is_file():
+                    continue  # reading a named pipe would not end; the sweep reports it
                 try:
                     event = loader(event_file.read_text(encoding="utf-8"))
                 except Exception:
@@ -850,7 +941,7 @@ def check_autonomy(
                 if not isinstance(event, dict):
                     continue
                 policy_path = str(event.get("policy_path") or "").strip()
-                if policy_path and not (project_dir / policy_path).is_file():
+                if policy_path and not _policy_file_exists(project_dir, policy_path):
                     orphaned.append(str(event_file.relative_to(project_dir)))
         if orphaned:
             cat.results.append(DoctorResult(
@@ -880,15 +971,17 @@ def check_autonomy(
             record_count = len(report["records"])
             error_files: List[str] = []
             advisory_files: List[str] = []
-            # Legacy advisories the sweep aggregates are reported once per
-            # code below; a record carrying only those stays out of the
-            # per-record advisory row so real defects are not buried.
-            aggregated = report.get("aggregated_advisories") or {}
+            # Harmless history is reported once per code below; a record
+            # carrying only that stays out of the per-record advisory row so
+            # real defects are not buried.
+            harmless: Dict[str, int] = {}
             for name, findings in sorted(report["records"].items()):
+                for code in {f["code"] for f in findings} & HARMLESS_AUDIT_ADVISORIES:
+                    harmless[code] = harmless.get(code, 0) + 1
                 severities = {
                     finding["severity"]
                     for finding in findings
-                    if finding["code"] not in aggregated
+                    if finding["code"] not in HARMLESS_AUDIT_ADVISORIES
                 }
                 if "error" in severities:
                     error_files.append(name)
@@ -956,14 +1049,13 @@ def check_autonomy(
                         f"findings: {_summarize_paths(advisory_files)}"
                     ),
                 ))
-            for code, names in aggregated.items():
+            for code, record_total in sorted(harmless.items()):
                 cat.results.append(DoctorResult(
                     name=f"{agent_name}/autonomy-audit-legacy-advisories",
-                    severity=Severity.warn,
+                    severity=Severity.ok,
                     message=(
-                        f"{agent_name}/autonomy audit — {len(names)} legacy "
-                        f"record(s) flagged {code} (aggregated; byte-preserved, "
-                        "never rewritten)"
+                        f"{agent_name}/autonomy audit — {record_total} legacy "
+                        f"record(s) with {code} (harmless history, never rewritten)"
                     ),
                 ))
 
@@ -990,9 +1082,7 @@ def check_agent_registry(
 
     loader = yaml_loader
     if loader is None:
-        yaml_mod = _try_yaml_import()
-        if yaml_mod is not None:
-            loader = yaml_mod.safe_load
+        loader = _bounded_loader()
     if loader is None:
         cat.results.append(DoctorResult(
             name="registry",
@@ -1082,6 +1172,14 @@ def check_agent_registry(
 # ── Category 6: Agent Status ─────────────────────────────────────────────
 
 
+def _is_empty_file(path: Path) -> bool:
+    """True for a file cut off to nothing, not for one with anybody's content."""
+    try:
+        return not read_status_bounded(path).strip()
+    except (OSError, ValueError):
+        return False
+
+
 def check_agent_status(
     project_dir: Path,
     yaml_loader: Optional[Any] = None,
@@ -1097,9 +1195,7 @@ def check_agent_status(
 
     loader = yaml_loader
     if loader is None:
-        yaml_mod = _try_yaml_import()
-        if yaml_mod is not None:
-            loader = yaml_mod.safe_load
+        loader = _bounded_loader()
 
     for agent_dir in sorted(agents_dir.iterdir()):
         if not is_agent_dir(agent_dir):
@@ -1117,16 +1213,27 @@ def check_agent_status(
             ))
             continue
 
+        if _is_empty_file(status_file):
+            cat.results.append(DoctorResult(
+                name=f"{agent_name}/status.yaml",
+                severity=Severity.warn,
+                message=f"{agent_name}/status.yaml — empty",
+                fix_hint=(
+                    "An interrupted write can leave it like this. Recreate it: "
+                    + shlex.join(["oacp", "doctor", "--project", project_dir.name, "--fix"])
+                ),
+                fixable="create_status",
+            ))
+            continue
+
         # Check staleness via updated_at field
         if loader is not None:
             try:
-                data = loader(status_file.read_text(encoding="utf-8"))
+                data = loader(read_status_bounded(status_file))
                 if isinstance(data, dict):
                     updated_at = data.get("updated_at")
                     if updated_at:
-                        ts = dt.datetime.strptime(
-                            str(updated_at), "%Y-%m-%dT%H:%M:%SZ"
-                        ).replace(tzinfo=dt.timezone.utc)
+                        ts = _parse_utc(updated_at)
                         age_hours = (now - ts).total_seconds() / 3600
                         if age_hours > STALE_STATUS_HOURS:
                             cat.results.append(DoctorResult(
@@ -1136,7 +1243,10 @@ def check_agent_status(
                                     f"{agent_name}/status.yaml — stale "
                                     f"(updated {int(age_hours)}h ago)"
                                 ),
-                                fix_hint="Agent may have exited without clean close",
+                                fix_hint=(
+                                    "Normal when the agent is idle or doesn't "
+                                    "keep this file"
+                                ),
                                 fixable="update_status",
                             ))
                             continue
@@ -1163,9 +1273,7 @@ def _configured_enforce_receivers(
     """Return receivers that explicitly configure signing enforcement."""
     loader = yaml_loader
     if loader is None:
-        yaml_mod = _try_yaml_import()
-        if yaml_mod is not None:
-            loader = yaml_mod.safe_load
+        loader = _bounded_loader()
     if loader is None:
         return []
 
@@ -1458,6 +1566,21 @@ def _use_color() -> bool:
     return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
 
 
+def _plain(text: str) -> str:
+    """*text* without what another agent's file could do to a terminal or to this report."""
+    lines = text.split("\n")
+    shown = [
+        "".join(
+            "?" if unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} else char
+            for char in line[:1000]
+        ) + ("..." if len(line) > 1000 else "")
+        for line in lines[:20]
+    ]
+    if len(lines) > 20:
+        shown.append("...")
+    return "\n        | ".join(shown)  # no line of our own starts like this, not even a hint
+
+
 def _write_report(
     categories: List[DoctorCategory],
     fh: Any,
@@ -1469,7 +1592,7 @@ def _write_report(
     if fixed:
         fh.write("Auto-fixed:\n")
         for desc in fixed:
-            fh.write(f"  - {desc}\n")
+            fh.write(f"  - {_plain(desc)}\n")
         fh.write("\n")
     for i, cat in enumerate(categories):
         if i > 0:
@@ -1486,15 +1609,15 @@ def _write_report(
             sym = SEVERITY_SYMBOL[result.severity]
             if color:
                 c = SEVERITY_COLOR[result.severity]
-                fh.write(f"    {c}{sym}{COLOR_RESET} {result.message}\n")
+                fh.write(f"    {c}{sym}{COLOR_RESET} {_plain(result.message)}\n")
             else:
-                fh.write(f"    {sym} {result.message}\n")
+                fh.write(f"    {sym} {_plain(result.message)}\n")
             if result.fix_hint and result.severity in (Severity.error, Severity.warn, Severity.skip):
                 hint_prefix = "        "
                 if color:
-                    fh.write(f"{hint_prefix}\033[2m{result.fix_hint}{COLOR_RESET}\n")
+                    fh.write(f"{hint_prefix}\033[2m{_plain(result.fix_hint)}{COLOR_RESET}\n")
                 else:
-                    fh.write(f"{hint_prefix}{result.fix_hint}\n")
+                    fh.write(f"{hint_prefix}{_plain(result.fix_hint)}\n")
 
     errs = has_errors(categories)
     fh.write("\n")
@@ -1559,6 +1682,173 @@ def _bundled_status_template() -> Optional[str]:
     return None
 
 
+def _status_from_template(content: str, runtime: str, *, bundled: bool) -> str:
+    """The template's text as the first status of an agent with this *runtime*."""
+    def put(key: str, value: str, text: str) -> str:
+        return re.sub(rf"^{key}:.*$", f"{key}: {value}", text, flags=re.MULTILINE)
+
+    # The model and capabilities in our own template are a Claude example. A
+    # home's own template keeps all but the runtime and the date.
+    if bundled:
+        content = put("model", "unknown", content)
+        capabilities = _runtime_capabilities(runtime)
+        if capabilities is not None:
+            content = re.sub(
+                r"^capabilities:.*\n(?:[ ]*- .*\n)*",
+                "capabilities:"
+                + ("".join(f"\n  - {name}" for name in capabilities) or " []")
+                + "\n",
+                content,
+                flags=re.MULTILINE,
+            )
+    content = put("runtime", runtime, content)
+    return content.replace(
+        'updated_at: "2026-02-16T20:00:00Z"', f'updated_at: "{utc_now_iso()}"'
+    )
+
+
+def _runtime_capabilities(runtime: str) -> Optional[List[str]]:
+    """The default capabilities of a runtime, or None when they can't be read."""
+    yaml_mod = _try_yaml_import()
+    if yaml_mod is None:
+        return None
+    try:
+        with _template_path("runtime_capabilities.yaml") as path:
+            defaults = yaml_mod.safe_load(path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    return list(defaults.get(runtime, {}).get("capabilities", []))
+
+
+def _declared_runtime(oacp_dir: Path, project_dir: Path, agent_name: str) -> str:
+    """The runtime an agent's card or global profile names, else its own name."""
+    loader = _bounded_loader()
+    for path in (
+        project_dir / "agents" / agent_name / "agent_card.yaml",
+        oacp_dir / "agents" / agent_name / "profile.yaml",
+    ):
+        if loader is None:
+            break
+        try:
+            runtime = loader(read_status_bounded(path)).get("runtime")
+        except Exception:
+            continue  # missing or damaged, which other checks report
+        if isinstance(runtime, str) and runtime in VALID_RUNTIMES - {"unknown"}:
+            return runtime
+    return agent_name if agent_name in VALID_RUNTIMES else "unknown"
+
+
+class _StatusChanged(Exception):
+    """The agent saved its status file while doctor worked on it."""
+
+
+def _read_status(status_file: Path) -> Optional[bytes]:
+    """The file's bytes, or None when there is none; OSError when it is no file."""
+    try:
+        if not stat.S_ISREG(status_file.stat().st_mode):
+            raise OSError("it is not a regular file")
+        return status_file.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _save_status(status_file: Path, content: str, *, expected: Optional[bytes]) -> None:
+    """Put *content* in place of the *expected* bytes, or of no file for None.
+
+    All or nothing: unlike a plain write this never truncates the file, so it
+    raises OSError where the file can't be replaced in one step.
+    """
+    path = status_file.resolve()
+    if expected is not None:
+        old = path.stat()
+        if old.st_nlink > 1:
+            raise OSError("it has a second name (hard link), so it can't be replaced safely")
+        if not os.access(path, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+    temp_path = path.with_name(f".{path.name}.{os.urandom(4).hex()}.tmp")
+    mode = 0o666 if expected is None else 0o600
+    try:
+        with open(
+            temp_path, "x", encoding="utf-8", newline="",
+            opener=lambda name, flags: os.open(name, flags, mode),
+        ) as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if expected is not None:
+            new = temp_path.stat()
+            if (new.st_uid, new.st_gid) != (old.st_uid, old.st_gid):
+                os.chown(temp_path, old.st_uid, old.st_gid)
+            _copy_file_access(path, temp_path)
+            os.utime(temp_path)
+        if _read_status(path) != expected:
+            raise _StatusChanged
+        if expected is None:
+            try:
+                os.link(temp_path, path)  # fails if there is a file by now
+                return
+            except FileExistsError:
+                raise _StatusChanged from None
+            except OSError:
+                pass  # no hard links on this file system
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _write_status(
+    result: DoctorResult,
+    status_file: Path,
+    make: Callable[[Optional[bytes]], Optional[str]],
+) -> bool:
+    """Replace the file by what *make* makes of its bytes; None leaves it alone."""
+    try:
+        expected = _read_status(status_file)
+        content = make(expected)
+        if content is None:
+            return False
+        _save_status(status_file, content, expected=expected)
+    except _StatusChanged:
+        result.fix_hint = "It changed while doctor ran, so --fix left it alone"
+        return False
+    except OSError as exc:
+        result.severity = Severity.error  # else a failed --fix ends like a good one
+        result.fix_hint = f"--fix could not write it: {exc.strerror or exc}"
+        return False
+    return True
+
+
+def _status_errors(content: str, agent_name: str) -> List[str]:
+    loader = _bounded_loader()
+    if loader is None:
+        return []
+    try:
+        return _validate_status_data(loader(content), agent_name)
+    except Exception as exc:
+        return [f"parse error: {exc}"]
+
+
+def _renewed_status(raw: bytes) -> Optional[str]:
+    """The file's text with updated_at set to now, or None when only a person can do it.
+
+    Only a value on the same line as its key can be replaced as text.
+    """
+    loader = _bounded_loader()
+    now_str = utc_now_iso()
+    try:
+        content = raw.decode("utf-8")
+        renewed = re.sub(
+            r"^updated_at:[^\r\n]*", f'updated_at: "{now_str}"', content, flags=re.MULTILINE
+        )
+        if loader is not None and loader(renewed) == {
+            **loader(content), "updated_at": now_str
+        }:
+            return renewed
+    except Exception:
+        pass
+    return None
+
+
 def apply_fixes(
     categories: List[DoctorCategory],
     oacp_dir: Path,
@@ -1591,48 +1881,60 @@ def apply_fixes(
                 status_file = agent_dir / "status.yaml"
                 # Find template: workspace copy first, then the bundled copy
                 # (repo checkout or installed wheel).
-                if template_path.is_file():
+                bundled = not template_path.is_file()
+                if not bundled:
                     content = template_path.read_text(encoding="utf-8")
                 else:
                     content = _bundled_status_template()
+                if content is not None:
+                    content = _status_from_template(
+                        content,
+                        _declared_runtime(oacp_dir, project_dir, agent_name),
+                        bundled=bundled,
+                    )
                 if content is None:
                     result.fix_hint = (
                         "agent_status.template.yaml not found in the workspace "
                         "templates/ or the installed package"
                     )
-                else:
-                    now_str = utc_now_iso()
-                    # Set runtime to agent name (if recognized) or "unknown"
-                    runtime = agent_name if agent_name in VALID_RUNTIMES else "unknown"
-                    content = re.sub(
-                        r'^runtime:.*$',
-                        f'runtime: {runtime}',
-                        content,
-                        flags=re.MULTILINE,
-                    )
-                    content = content.replace(
-                        'updated_at: "2026-02-16T20:00:00Z"',
-                        f'updated_at: "{now_str}"',
-                    )
-                    status_file.write_text(content, encoding="utf-8")
-                    result.severity = Severity.ok
+                    continue
+
+                def first_status(raw: Optional[bytes], content: str = content) -> str:
+                    if raw is not None and raw.strip():
+                        raise _StatusChanged
+                    return content
+
+                if _write_status(result, status_file, first_status):
+                    # An earlier schema check saw the file this one replaces.
+                    errs = "; ".join(_status_errors(content, agent_name))
+                    for other in (r for c in categories for r in c.results):
+                        if other is not result and other.name == result.name:
+                            other.severity = Severity.error if errs else Severity.ok
+                            other.message = f"{agent_name}/status.yaml — {errs or 'valid'}"
+                    result.severity = Severity.error if errs else Severity.ok
                     result.message = f"{agent_name}/status.yaml — created from template"
                     result.fix_hint = ""
+                    if errs:
+                        result.message += f", but {errs}"
+                        result.fix_hint = f"Repair the template and the file: {template_path}"
                     result.fixable = ""
                     fixed.append(f"Created {agent_name}/status.yaml")
 
             elif result.fixable == "update_status":
                 status_file = agent_dir / "status.yaml"
-                if status_file.is_file():
-                    now_str = utc_now_iso()
-                    text = status_file.read_text(encoding="utf-8")
-                    text = re.sub(
-                        r'^updated_at:.*$',
-                        f'updated_at: "{now_str}"',
-                        text,
-                        flags=re.MULTILINE,
-                    )
-                    status_file.write_text(text, encoding="utf-8")
+
+                def renewed(raw: Optional[bytes], result: DoctorResult = result) -> Optional[str]:
+                    if raw is None:
+                        raise _StatusChanged
+                    text = _renewed_status(raw)
+                    if text is None:
+                        result.fix_hint = (
+                            "--fix can't edit this file: set updated_at by hand, "
+                            "on one line with its value"
+                        )
+                    return text
+
+                if _write_status(result, status_file, renewed):
                     result.severity = Severity.ok
                     result.message = f"{agent_name}/status.yaml — timestamp updated"
                     result.fix_hint = ""
@@ -1672,7 +1974,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument(
         "--fix",
         action="store_true",
-        help="Auto-fix safe issues (missing inbox dirs, missing/stale status.yaml)",
+        help="Auto-fix safe issues (missing inbox dirs, missing/empty/stale status.yaml)",
     )
     parser.add_argument(
         "-o",
@@ -1686,7 +1988,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv or sys.argv[1:])
     from _oacp_env import resolve_oacp_home
-    oacp_dir = resolve_oacp_home(args.oacp_dir).resolve()
+    oacp_dir = resolve_oacp_home(args.oacp_dir, missing_ok=True).resolve()
 
     categories = run_doctor(
         project=args.project,

@@ -193,6 +193,26 @@ def _parse_simple_yaml(raw: str) -> Dict[str, Any]:
     return data
 
 
+# Receivers tell a repeated message by the text of its ID.
+_ID_NOT_TEXT = "field 'id' must be text: put it in quotes"
+
+
+def _id_type_errors(raw: str) -> List[str]:
+    """What is wrong with the type that YAML gives the ID of the message *raw*.
+
+    ``_load_message`` reads every value as text, but the admission gate reads the
+    types. This looks at the type alone and makes no value: another field may hold
+    one that cannot be made, such as February 30, or a number too long for the gate.
+    """
+    try:
+        import yaml
+    except ImportError:
+        return []  # the simple parser knows only text
+    node = yaml.compose(raw, Loader=yaml.SafeLoader)
+    tags = [value.tag for key, value in node.value if key.value == "id"]
+    return [] if tags[-1] == "tag:yaml.org,2002:str" else [_ID_NOT_TEXT]
+
+
 def _load_message(raw: str) -> Dict[str, Any]:
     try:
         return load_yaml_mapping(
@@ -264,6 +284,8 @@ def validate_message_dict(
         errors.append(f"unknown field(s): {', '.join(unknown)}")
 
     msg_id = _as_scalar_str(data, "id", errors)
+    if msg_id and not isinstance(data["id"], str):
+        errors.append(_ID_NOT_TEXT)
     sender = _as_scalar_str(data, "from", errors)
     msg_type = _as_scalar_str(data, "type", errors)
     priority = _as_scalar_str(data, "priority", errors)
@@ -425,6 +447,8 @@ def validate_message_file(
         return [str(exc)]
 
     errors = validate_message_dict(data)
+    if data.get("id") and isinstance(data["id"], str):
+        errors.extend(_id_type_errors(raw))
 
     # Raw-position rule for signed messages, checked against the exact
     # on-disk bytes: the auth trailer must be the final physical line,
@@ -446,20 +470,26 @@ def validate_message_file(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate an agent hub inbox/outbox message YAML file.")
-    parser.add_argument("message_file", help="Path to message YAML")
+    parser.add_argument(
+        "message_files", nargs="+", metavar="message_file",
+        help="Path to message YAML; several are checked in turn",
+    )
     parser.add_argument("--quiet", action="store_true", help="Suppress success output")
     args = parser.parse_args()
 
-    path = Path(args.message_file)
-    errors = validate_message_file(path)
-    if errors:
+    exit_code = 0
+    for name in args.message_files:
+        path = Path(name)
+        errors = validate_message_file(path)
+        # One file keeps the short form: its name is on the command line.
+        where = f"{path}: " if len(args.message_files) > 1 else ""
         for err in errors:
-            print(f"ERROR: {err}", file=sys.stderr)
-        return 1
-
-    if not args.quiet:
-        print(f"OK: {path}")
-    return 0
+            print(f"ERROR: {where}{err}", file=sys.stderr)
+        if errors:
+            exit_code = 1
+        elif not args.quiet:
+            print(f"OK: {path}")
+    return exit_code
 
 
 if __name__ == "__main__":

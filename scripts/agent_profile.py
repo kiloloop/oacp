@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import copy
 from contextlib import contextmanager
-import fcntl
 import os
 import stat
 import sys
@@ -48,6 +47,7 @@ from _oacp_constants import (
     is_agent_dir,
 )
 
+from _oacp_lock import exclusive_directory_lock
 from _oacp_yaml import YAMLMappingError, load_yaml_mapping
 
 VALID_RUNTIMES = tuple(runtime for runtime in ALL_RUNTIMES if runtime != "unknown")
@@ -65,13 +65,18 @@ def _load_yaml(path: Path) -> Dict[str, Any]:
     """Load a YAML file using PyYAML."""
     if yaml is None:
         raise RuntimeError("PyYAML is required: pip install pyyaml")
-    raw = path.read_text(encoding="utf-8")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"not UTF-8 text: {path}: {exc}") from exc
     try:
         return load_yaml_mapping(raw, allow_empty=True)
     except yaml.YAMLError as exc:
         raise ValueError(f"invalid YAML in {path}: {exc}") from exc
     except YAMLMappingError as exc:
         raise ValueError(f"top-level YAML must be a mapping: {path}") from exc
+    except ValueError as exc:  # such as the date 2026-02-30
+        raise ValueError(f"invalid value in {path}: {exc}") from exc
 
 
 def _dump_yaml(data: Dict[str, Any]) -> str:
@@ -85,15 +90,8 @@ def _dump_yaml(data: Dict[str, Any]) -> str:
 def _locked_profile(profile_path: Path) -> Iterator[None]:
     """Serialize updates to one global profile across concurrent writers."""
     profile_path.parent.mkdir(parents=True, exist_ok=True)
-    directory_fd = os.open(profile_path.parent, os.O_RDONLY)
-    try:
-        fcntl.flock(directory_fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(directory_fd, fcntl.LOCK_UN)
-    finally:
-        os.close(directory_fd)
+    with exclusive_directory_lock(profile_path.parent):
+        yield
 
 
 def _atomic_write_profile(path: Path, data: Dict[str, Any]) -> None:
@@ -487,7 +485,11 @@ def cmd_show(args: argparse.Namespace, oacp_root: Path) -> int:
         print(f"Error: {err}", file=sys.stderr)
         return 1
 
-    profile = resolve_agent_profile(oacp_root, name, project=project)
+    try:
+        profile = resolve_agent_profile(oacp_root, name, project=project)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if profile is None:
         label = f"agent '{name}'"
         if project:

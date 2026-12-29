@@ -103,6 +103,16 @@ def test_only_fired_reasons_classify_and_approval_is_still_required():
     assert result["result"]["human_outcome"]["recorded"] is False
 
 
+#: With the first, only the profile is YAML. With the others the whole body is, and
+#: the gate reads the annotation a second time when it looks for `round`.
+PROSE = pytest.mark.parametrize(
+    "prose", ["Inspect the parser.", "", "round: 1", "side_effects: []"],
+    ids=["prose", "empty", "round", "effects"],
+)
+LONG = "9" * 1001
+
+
+@PROSE
 @pytest.mark.parametrize(
     "annotation",
     [
@@ -113,11 +123,15 @@ def test_only_fired_reasons_classify_and_approval_is_still_required():
         '  expected_pauses: |\n    future_pause_code\n',
         '  expected_pauses: &annotation ["future_pause_code"]\n',
         '  expected_pauses: &annotation [*annotation]\n',
+        pytest.param(f"  expected_pauses: {LONG}\n", id="long number"),
+        pytest.param(f"  expected_pauses: [{LONG}, {LONG}.5]\n", id="long numbers in a list"),
+        pytest.param(f"  expected_pauses: {{? {LONG} : a}}\n", id="long number as a name"),
+        pytest.param("  expected_pauses: [1" + ":1" * 1000 + "]\n", id="long number to the base of 60"),
     ],
 )
-def test_invalid_advisory_values_warn_without_changing_admission(annotation):
-    baseline = _evaluate(_message())
-    result = _evaluate(_message(annotation))
+def test_invalid_advisory_values_warn_without_changing_admission(annotation, prose):
+    baseline = _evaluate(_message(prose=prose))
+    result = _evaluate(_message(annotation, prose=prose))
     assert result["decision"] == baseline["decision"] == "auto_accepted"
     assert result["reason_codes"] == baseline["reason_codes"]
     assert result["scope_envelope"] == baseline["scope_envelope"]
@@ -125,6 +139,67 @@ def test_invalid_advisory_values_warn_without_changing_admission(annotation):
     assert result["matched_patterns"] == baseline["matched_patterns"] == []
     assert all(note["code"] == "expected_pauses_declaration_warning" for note in result["logged_notes"])
     assert result["logged_notes"]
+
+
+@PROSE
+@pytest.mark.parametrize("shape", ["[{}]", "{{<<: [{}]}}"], ids=["lists", "merge keys"])
+def test_an_advisory_value_that_never_ends_changes_nothing_but_only_there(shape, prose):
+    levels = "".join(
+        f"    x{n}: &x{n} " + shape.format(", ".join([f"*x{n - 1}"] * 10) if n else "{a: b}") + "\n"
+        for n in range(10)
+    )
+    result = _evaluate(_message("  expected_pauses:\n" + levels, prose=prose))
+    assert result["decision"] == "auto_accepted" and result["logged_notes"]
+    # The same value in a field that somebody reads.
+    used = _evaluate(_message("  expected_pauses:\n" + levels + "  note: *x9\n", prose=prose))
+    assert used["decision"] == "paused"
+
+
+@PROSE
+def test_an_advisory_value_that_fits_only_by_itself_changes_nothing(prose):
+    """Around the limit it is the annotation and the rest together that are too much."""
+    warned = []
+    for times in range(80, 110):
+        codes = ", ".join(["&c " + "c" * 200] + ["*c"] * times)
+        result = _evaluate(_message(f"  expected_pauses: [{codes}]\n", prose=prose))
+        assert result["decision"] == "auto_accepted", times
+        warned.append("must be a list" in str(result["logged_notes"]))
+    assert warned == sorted(warned) and set(warned) == {False, True}
+
+
+@PROSE
+@pytest.mark.parametrize("annotation", [
+    f"  note: {LONG}\n",
+    f"  expected_pauses: [&n {LONG}]\n  note: *n\n",
+    "  expected_pauses: [" + "?," * 9000 + "]\n",
+    "  expected_pauses: " + "[" * 600 + "]" * 600 + "\n",
+], ids=["long number", "long number from the annotation", "too many values", "too deep"])
+def test_what_is_too_much_for_the_rest_of_the_profile_still_pauses(annotation, prose):
+    result = _evaluate(_message(annotation, prose=prose))
+    assert result["decision"] == "paused"
+    assert result["reason_codes"] == ["task_profile_unparsable"]
+
+
+@pytest.mark.parametrize("declared", [
+    f"round: {LONG}", f"side_effects: [{LONG}]", "round: *n", "side_effects: *n",
+], ids=["round", "effects", "round from the annotation", "effects from the annotation"])
+def test_the_annotation_hides_nothing_that_the_body_declares(declared):
+    """An alias must follow its anchor, so the declaration comes after the profile."""
+    message = _message(f"  expected_pauses: [&n {LONG}]\n{declared}\n", prose="")
+    assert _evaluate(message)["decision"] == "paused"
+
+
+def test_what_a_refused_body_declares_is_not_taken_for_nothing():
+    """The keys are in quotes, so only YAML sees them; and it may give up on this body."""
+    declared = '"round": 4\n"side_effects": [git_push_or_deploy]'
+    levels = "".join(
+        f"    x{n}: &x{n} [{', '.join([f'*x{n - 1}'] * 10) if n else 'a'}]\n" for n in range(10)
+    )
+    assert _evaluate(_message(prose=declared))["decision"] == "paused"
+    inside = _message("  expected_pauses:\n" + levels, prose=declared)
+    beside = _message(prose=f"{declared}\nnotes:\n{levels}")
+    for hidden in (inside, beside):
+        assert _evaluate(hidden)["decision"] == "paused"
 
 
 def test_unknown_codes_are_preserved_but_do_not_match():

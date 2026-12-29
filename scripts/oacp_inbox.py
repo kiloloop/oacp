@@ -92,7 +92,10 @@ def _mtime_stub(
     now: Optional[dt.datetime] = None,
     **extra: str,
 ) -> Dict[str, str]:
-    """Preview row built from filesystem metadata only (nothing parsed)."""
+    """Preview row built from filesystem metadata only (nothing parsed).
+
+    Raises FileNotFoundError when the message is gone.
+    """
     created_at = dt.datetime.fromtimestamp(path.stat().st_mtime, tz=dt.timezone.utc)
     stub = {
         "from": "?",
@@ -171,7 +174,11 @@ def _message_preview(
 def _list_inbox_files(inbox_dir: Path) -> List[Path]:
     if not inbox_dir.is_dir():
         return []
-    return sorted(path for path in inbox_dir.iterdir() if path.is_file() and path.suffix == ".yaml")
+    try:
+        entries = list(inbox_dir.iterdir())
+    except FileNotFoundError:
+        return []  # moved away since the check above
+    return sorted(path for path in entries if path.is_file() and path.suffix == ".yaml")
 
 
 def _agent_report(
@@ -190,10 +197,12 @@ def _agent_report(
         project=project_dir.name,
         oacp_dir=str(oacp_root),
     )
-    messages = [
-        _message_preview(path, now=now, verification=verification)
-        for path in _list_inbox_files(inbox_dir)
-    ]
+    messages = []
+    for path in _list_inbox_files(inbox_dir):
+        try:
+            messages.append(_message_preview(path, now=now, verification=verification))
+        except FileNotFoundError:
+            continue  # archived by another session since the folder was listed
     report = {
         "agent": agent,
         "inbox_path": str(inbox_dir),
@@ -303,6 +312,8 @@ def render_report(report: Dict[str, Any]) -> str:
             body = "No pending messages."
         else:
             body = _render_table(agent_report["messages"])
+        if agent_report.get("policy_error") and count:
+            body = f"Held: {sanitize_text(agent_report['policy_error'], limit=1000)}\n\n{body}"
         sections.append(f"{header}\n\n{body}")
     return "\n\n".join(sections) + "\n"
 

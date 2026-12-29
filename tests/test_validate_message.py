@@ -5,14 +5,18 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from _oacp_constants import AGENT_RE  # noqa: E402
-from validate_message import validate_message_dict  # noqa: E402
+from validate_message import validate_message_dict, validate_message_file  # noqa: E402
 
 
 def _base_msg(**overrides):
@@ -149,6 +153,41 @@ class TestReviewTelemetryFields(unittest.TestCase):
         )
         self.assertEqual(validate_message_dict(msg), [])
 
+    def test_an_id_that_yaml_does_not_read_as_text_is_refused(self):
+        for message_id in (123, 0, 1.5, True, False):
+            self.assertEqual(
+                validate_message_dict(_base_msg(id=message_id)),
+                ["field 'id' must be text: put it in quotes"],
+            )
+            self.assertEqual(validate_message_dict(_base_msg(id=str(message_id))), [])
+
+    def test_a_file_is_checked_for_an_id_that_is_not_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "message.yaml"
+            rest = yaml.safe_dump({k: v for k, v in _base_msg().items() if k != "id"})
+            for written, errors in (
+                ("msg-1", 0), ('"123"', 0), ("'true'", 0), ("!!str 123", 0), ("&a msg-1", 0),
+                ("123", 1), ("0x7b", 1), ("1e3", 0), ("1.5", 1), ("true", 1), ("yes", 1),
+                ("2026-02-13", 1), ("~", 1), ("", 1), ("[a]", 1), ("&a 123", 1), ("=", 1),
+            ):
+                # The gate cannot make a value of the last two subjects.
+                for subject in ("hello", "2026-02-28", "2026-02-29", "!!int x"):
+                    with self.subTest(id=written, subject=subject):
+                        text = rest.replace("subject: ", f"subject: {subject} #")
+                        path.write_text(f"id: {written}\n{text}", encoding="utf-8")
+                        self.assertEqual(len(validate_message_file(path)), errors)
+
+    def test_the_check_of_the_id_leaves_a_long_number_in_another_field_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "message.yaml"
+            for body in ("9" * 1_000, "9" * 1_001, "9" * 9_000, '"' + "9" * 1_001 + '"'):
+                for written, errors in (("msg-1", 0), ("123", 1)):
+                    with self.subTest(length=len(body), id=written):
+                        text = yaml.safe_dump(_base_msg(id="ID", body="BODY"))
+                        text = text.replace("id: ID", f"id: {written}").replace("BODY", body)
+                        path.write_text(text, encoding="utf-8")
+                        self.assertEqual(len(validate_message_file(path)), errors)
+
     def test_numeric_strings_from_yaml_base_loader_are_accepted(self):
         msg = _base_msg(
             type="review_feedback",
@@ -217,6 +256,37 @@ class TestWorkflowBodyBoundary(unittest.TestCase):
             )
             self.assertTrue(any("expires_at" in error for error in errors))
             self.assertEqual(notes, [])
+
+
+class TestSeveralFiles(unittest.TestCase):
+    """The quickstart checks a whole inbox with one glob."""
+
+    def run_main(self, *args):
+        script = Path(__file__).resolve().parent.parent / "scripts" / "validate_message.py"
+        return subprocess.run(
+            [sys.executable, str(script), *map(str, args)], capture_output=True, text=True
+        )
+
+    def test_each_file_is_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good, other, bad = (Path(tmp, name) for name in ("a.yaml", "b.yaml", "c.yaml"))
+            for path in (good, other):
+                path.write_text(yaml.safe_dump(_base_msg()), encoding="utf-8")
+            bad.write_text("id: x\n", encoding="utf-8")
+
+            result = self.run_main(good, other)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, f"OK: {good}\nOK: {other}\n")
+
+            result = self.run_main(bad, good)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, f"OK: {good}\n")
+            for line in result.stderr.splitlines():
+                self.assertTrue(line.startswith(f"ERROR: {bad}: "), line)
+
+            alone = self.run_main(bad)
+            self.assertEqual(alone.returncode, 1)
+            self.assertNotIn(str(bad), alone.stderr)
 
 
 if __name__ == "__main__":

@@ -16,20 +16,28 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import errno
+import glob
 import json
+import os
 import re
+import stat
 import sys
 import time
+from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence
 
 from oacp_inbox import sanitize_text
 from _oacp_yaml import YAMLMappingError, load_yaml_mapping
 
 
 STATE_VERSION = 1
+
+# How long one run waits for other watchers that use the same position files.
+LOCK_TIMEOUT = 10.0
 
 _DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _STATE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -76,7 +84,7 @@ class WatchTarget:
 def _resolve_oacp_home(explicit: Optional[str] = None) -> Path:
     from _oacp_env import resolve_oacp_home
 
-    return resolve_oacp_home(explicit)
+    return resolve_oacp_home(explicit, missing_ok=True)
 
 
 def _parse_yaml_mapping_bytes(raw: bytes, path: Path) -> Dict[str, Any]:
@@ -166,9 +174,35 @@ def _error_event(
     return payload
 
 
+class _OutputClosed(Exception):
+    """Nobody can read what this command prints any more."""
+
+
+def _print_line(text: str) -> None:
+    if sys.stdout is None:  # started with stdout closed, where print() does nothing
+        raise _OutputClosed("stdout is closed")
+    try:
+        try:
+            print(text)
+        except UnicodeEncodeError:
+            encoding = sys.stdout.encoding or "ascii"
+            print(text.encode(encoding, "backslashreplace").decode(encoding))
+    except OSError as exc:
+        raise _OutputClosed(str(exc)) from exc
+
+
+def _flush_output() -> None:
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.flush()
+    except OSError as exc:
+        raise _OutputClosed(str(exc)) from exc
+
+
 def _emit_event(event: Dict[str, Any], *, json_output: bool) -> None:
     if json_output:
-        print(json.dumps(event, sort_keys=True))
+        _print_line(json.dumps(event, sort_keys=True))
     else:
         def field(value: Any, *, filename: bool = False) -> str:
             text = sanitize_text(value)
@@ -176,7 +210,7 @@ def _emit_event(event: Dict[str, Any], *, json_output: bool) -> None:
             return text if re.fullmatch(pattern, text) else json.dumps(text)
 
         subject = sanitize_text(event.get("subject", ""))
-        print(
+        _print_line(
             " ".join(
                 str(part)
                 for part in (
@@ -197,7 +231,8 @@ def _emit_error(event: Dict[str, Any], *, json_output: bool) -> None:
     location = event.get("path") or event.get("file") or "(unknown)"
     print(f"ERROR: {sanitize_text(location)}: {sanitize_text(event['error'])}", file=sys.stderr)
     if json_output:
-        print(json.dumps(event, sort_keys=True))
+        with suppress(_OutputClosed):  # it is on stderr
+            _print_line(json.dumps(event, sort_keys=True))
 
 
 def _discover_all_projects(oacp_root: Path, agent: str) -> List[str]:
@@ -326,14 +361,124 @@ def _load_state(state_file: Path) -> tuple[Dict[str, Any], bool]:
     )
 
 
-def _write_state(state_file: Path, payload: Dict[str, Any]) -> None:
+def _write_state(
+    state_file: Path,
+    payload: Dict[str, Any],
+    announce: Callable[[], None] = lambda: None,
+) -> None:
+    """Save the position, with *announce* run just before it takes effect.
+
+    The new position is on disk before anything is announced, so a full disk
+    announces nothing. It counts only after the announcement got out, so a
+    watcher that is stopped in between repeats a message and never loses one.
+    """
     state_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = state_file.with_suffix(".json.tmp")
     tmp_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+    announce()
     tmp_path.replace(state_file)
+
+
+def _lock_path(state_file: Path) -> Path:
+    return state_file.with_name(state_file.name + ".lock")
+
+
+@contextmanager
+def _locked_state(
+    state_file: Path, *, timeout: float, required: bool = False
+) -> Iterator[None]:
+    """Keep other watchers off this position file; TimeoutError if one stays on it.
+
+    Where no lock can be taken (no flock on this system or file system, or a
+    lock file of another user), a scan goes on without one. With *required*,
+    as for deleting the file, that is an OSError.
+    """
+    lock_path = _lock_path(state_file)
+    deadline = time.monotonic() + timeout
+    fd: Optional[int] = None
+    try:
+        while fd is None:
+            try:
+                import fcntl
+
+                state_file.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not os.path.samestat(os.fstat(fd), os.stat(lock_path)):
+                    raise FileNotFoundError(lock_path)  # pruned while we opened it
+            except (BlockingIOError, FileNotFoundError) as exc:
+                if fd is not None:
+                    os.close(fd)
+                    fd = None
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "another watcher is using this position file; give each "
+                        "watcher its own --state-id"
+                    ) from exc
+                time.sleep(0.05)
+            except (ImportError, OSError) as exc:
+                if required:
+                    raise OSError(f"no lock on it: {exc}") from exc
+                break
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _last_used(state_file: Path) -> float:
+    """When a scan last used this position, also one that could not announce."""
+    used = state_file.stat().st_mtime
+    try:
+        return max(used, state_file.with_suffix(".json.tmp").stat().st_mtime)
+    except FileNotFoundError:
+        return used
+
+
+def _prune_states(target: WatchTarget, *, older_than: float) -> List[Dict[str, Any]]:
+    """Delete this agent's --state-id positions that no scan used since *older_than*."""
+    errors: List[Dict[str, Any]] = []
+    for path in sorted(target.state_file.parent.glob(f"{glob.escape(target.agent)}.*.json")):
+        try:
+            if path == target.state_file or _last_used(path) >= older_than:
+                continue
+            with _locked_state(path, timeout=0, required=True):
+                data = json.loads(path.read_text(encoding="utf-8"))
+                # "bob.x.json" is bob's position x or the shared one of "bob.x".
+                if (
+                    not isinstance(data, dict)
+                    or data.get("agent") != target.agent
+                    or path.name != f"{target.agent}.{data.get('state_id')}.json"
+                    or _last_used(path) >= older_than
+                ):
+                    continue
+                path.unlink()
+                path.with_suffix(".json.tmp").unlink(missing_ok=True)
+                _lock_path(path).unlink(missing_ok=True)
+        except (TimeoutError, FileNotFoundError, ValueError):
+            continue  # in use, already gone, or not a position file
+        except OSError as exc:
+            errors.append(
+                _error_event(
+                    target.project,
+                    target.agent,
+                    error=f"failed to prune state file: {exc}",
+                    path=path,
+                )
+            )
+    return errors
+
+
+def _is_gone(path: Path) -> bool:
+    """True when there is no file any more, not when it can't be looked at."""
+    try:
+        path.stat()
+    except OSError as exc:
+        return exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+    return False
 
 
 def _scan_target(
@@ -357,14 +502,19 @@ def _scan_target(
     for path in sorted(
         candidate
         for candidate in target.inbox_dir.iterdir()
-        if candidate.is_file() and candidate.suffix == ".yaml"
+        if candidate.suffix == ".yaml"
     ):
         try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
             metadata = _message_metadata(
                 target.project, target.agent, path, verification
             )
-            mtime = path.stat().st_mtime
+            mtime = info.st_mtime
         except Exception as exc:
+            if _is_gone(path):
+                continue  # archived since the folder was listed
             errors.append(
                 _error_event(
                     target.project,
@@ -416,6 +566,127 @@ def _build_delta_events(
     return events
 
 
+def _process_target(
+    target: WatchTarget,
+    *,
+    since_epoch: float,
+    show_archived: bool,
+    oacp_dir: Optional[str],
+    json_output: bool,
+) -> bool:
+    """Announce what changed in one inbox and save the position; False on an error."""
+    step, path = "invalid state file", target.state_file
+    try:
+        previous_state, state_existed = _load_state(target.state_file)
+        if state_existed:
+            with suppress(OSError):  # in use, even if this scan fails later
+                os.utime(target.state_file)
+        step, path = "failed to read inbox", target.inbox_dir
+        current_messages, mtimes, scan_errors = _scan_target(target, oacp_dir)
+        for event in scan_errors:
+            _emit_error(event, json_output=json_output)
+        previous_messages = previous_state["messages"]
+        # A file that can't be read is still in the inbox: keep what is known of it.
+        for event in scan_errors:
+            if event["file"] in previous_messages:
+                current_messages[event["file"]] = previous_messages[event["file"]]
+        payload: Dict[str, Any] = {
+            "version": STATE_VERSION,
+            "project": target.project,
+            "agent": target.agent,
+        }
+        if target.state_id is not None:
+            payload["state_id"] = target.state_id
+        step, path = "failed to write state file", target.state_file
+        if not state_existed:
+            # First run for this target: seed baseline with messages whose mtime <= since.
+            # NEW_MESSAGE events fire only for files newer than the cutoff.
+            previous_messages = {
+                file_name: current_messages[file_name]
+                for file_name in current_messages
+                if mtimes.get(file_name, 0.0) <= since_epoch
+            }
+            # Later runs must start from this baseline even if this one is stopped.
+            _write_state(target.state_file, {**payload, "messages": previous_messages})
+        events = _build_delta_events(
+            target,
+            previous_messages,
+            current_messages,
+            show_archived=show_archived,
+        )
+
+        def announce() -> None:
+            for event in events:
+                _emit_event(event, json_output=json_output)
+            _flush_output()
+
+        _write_state(
+            target.state_file, {**payload, "messages": current_messages}, announce
+        )
+    except _OutputClosed:
+        raise
+    except Exception as exc:
+        _emit_error(
+            _error_event(target.project, target.agent, error=f"{step}: {exc}", path=path),
+            json_output=json_output,
+        )
+        return False
+    return not scan_errors
+
+
+def _process_targets(
+    targets: Sequence[WatchTarget],
+    *,
+    since_epoch: float,
+    show_archived: bool,
+    oacp_dir: Optional[str],
+    json_output: bool,
+) -> bool:
+    """Process one target after the other; False when anything failed."""
+    clean = True
+    output_lost = False
+
+    def lose_output(reason: _OutputClosed) -> None:
+        print(f"ERROR: cannot write events: {reason}", file=sys.stderr)
+        if sys.stdout is not None:
+            # Keep the interpreter's own flush at exit from failing again.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    for target in targets:
+        try:
+            # Without output the other projects still get the baseline of a first run.
+            with redirect_stdout(None) if output_lost else nullcontext(), _locked_state(
+                target.state_file, timeout=deadline - time.monotonic()
+            ):
+                clean &= _process_target(
+                    target,
+                    since_epoch=since_epoch,
+                    show_archived=show_archived,
+                    oacp_dir=oacp_dir,
+                    json_output=json_output,
+                )
+        except TimeoutError as exc:
+            clean = False
+            _emit_error(
+                _error_event(
+                    target.project, target.agent, error=str(exc), path=target.state_file
+                ),
+                json_output=json_output,
+            )
+        except _OutputClosed as exc:
+            clean = False
+            if not output_lost:
+                output_lost = True
+                lose_output(exc)
+    try:
+        _flush_output()
+    except _OutputClosed as exc:
+        clean = False
+        lose_output(exc)
+    return clean
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -447,6 +718,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
     )
     parser.add_argument(
+        "--drop-unused-state",
+        metavar="AGE",
+        default=None,
+        help=(
+            "First delete this agent's --state-id cursor files that no scan has "
+            "used for AGE ('12h', '30d'). A watcher that comes back later starts "
+            "like a new one."
+        ),
+    )
+    parser.add_argument(
         "--since",
         default="now",
         help=(
@@ -473,6 +754,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         since_epoch = _parse_since(args.since, now=time.time())
     except argparse.ArgumentTypeError as exc:
         parser.error(str(exc))
+    prune_epoch: Optional[float] = None
+    if args.drop_unused_state is not None:
+        if not re.fullmatch(r"[0-9]{1,6}[smhd]", args.drop_unused_state) or not int(
+            args.drop_unused_state[:-1]
+        ):
+            parser.error("--drop-unused-state must be a duration such as '12h' or '30d'")
+        prune_epoch = _parse_since(args.drop_unused_state, now=time.time())
     oacp_root = _resolve_oacp_home(args.oacp_dir)
 
     targets, target_errors = _resolve_targets(
@@ -482,78 +770,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         oacp_root=oacp_root,
         state_id=args.state_id,
     )
-    had_errors = False
-    if target_errors:
-        had_errors = True
-        for event in target_errors:
-            _emit_error(event, json_output=args.json_output)
-    if not targets:
-        return 1 if had_errors else 0
-
-    events: List[Dict[str, Any]] = []
-
-    for target in targets:
-        try:
-            previous_state, state_existed = _load_state(target.state_file)
-        except Exception as exc:
-            had_errors = True
-            _emit_error(
-                _error_event(
-                    target.project,
-                    target.agent,
-                    error=f"invalid state file: {exc}",
-                    path=target.state_file,
-                ),
-                json_output=args.json_output,
-            )
-            continue
-        current_messages, mtimes, scan_errors = _scan_target(target, args.oacp_dir)
-        if scan_errors:
-            had_errors = True
-            for event in scan_errors:
-                _emit_error(event, json_output=args.json_output)
-        previous_messages = previous_state["messages"]
-        if not state_existed:
-            # First run for this target: seed baseline with messages whose mtime <= since.
-            # NEW_MESSAGE events fire only for files newer than the cutoff.
-            previous_messages = {
-                file_name: current_messages[file_name]
-                for file_name in current_messages
-                if mtimes.get(file_name, 0.0) <= since_epoch
-            }
-        target_events = _build_delta_events(
-            target,
-            previous_messages,
-            current_messages,
-            show_archived=args.show_archived,
-        )
-        payload = {
-            "version": STATE_VERSION,
-            "project": target.project,
-            "agent": target.agent,
-            "messages": current_messages,
-        }
-        if target.state_id is not None:
-            payload["state_id"] = target.state_id
-        try:
-            _write_state(target.state_file, payload)
-        except Exception as exc:
-            had_errors = True
-            _emit_error(
-                _error_event(
-                    target.project,
-                    target.agent,
-                    error=f"failed to write state file: {exc}",
-                    path=target.state_file,
-                ),
-                json_output=args.json_output,
-            )
-            continue
-        events.extend(target_events)
-
-    for event in events:
-        _emit_event(event, json_output=args.json_output)
-    return 1 if had_errors else 0
+    if prune_epoch is not None:
+        for target in targets:
+            target_errors.extend(_prune_states(target, older_than=prune_epoch))
+    for event in target_errors:
+        _emit_error(event, json_output=args.json_output)
+    clean = _process_targets(
+        targets,
+        since_epoch=since_epoch,
+        show_archived=args.show_archived,
+        oacp_dir=args.oacp_dir,
+        json_output=args.json_output,
+    )
+    return 0 if clean and not target_errors else 1
 
 
 if __name__ == "__main__":

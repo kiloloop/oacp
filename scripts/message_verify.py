@@ -55,7 +55,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 _scripts_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(_scripts_dir))
@@ -120,15 +120,39 @@ class TrustRootError(ValueError):
     """Raised when the receiver pin file exists but cannot be used."""
 
 
-def read_message_bounded(path: Path) -> bytes:
+def read_message_bounded(path: Union[str, Path]) -> bytes:
     """Read at most MAX_MESSAGE_BYTES + 1 bytes from an untrusted message file.
 
     The cap is enforced at the file handle — an oversized inbox artifact is
     never fully allocated before being labeled invalid. The +1 byte lets
     verify_message distinguish exactly-at-cap from over-cap.
+
+    A named pipe or a device in the folder is an OSError. Without
+    ``O_NONBLOCK`` the open itself would wait for the pipe's other end.
     """
-    with open(path, "rb") as handle:
-        return handle.read(MAX_MESSAGE_BYTES + 1)
+    # Windows has no O_NONBLOCK (nor FIFOs in the filesystem) and opens in text
+    # mode without O_BINARY, which would change the bytes under verification.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"not a regular file: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read(MAX_MESSAGE_BYTES + 1)
+    finally:
+        os.close(fd)
+
+
+def read_status_bounded(path: Path) -> str:
+    """The text of an agent's ``status.yaml``; a ValueError when it is over the cap.
+
+    Its reader is somebody else than its writer, as with a message, and parsing
+    takes the longer the more there is of it, comments included.
+    """
+    raw = read_message_bounded(path)
+    if len(raw) > MAX_MESSAGE_BYTES:
+        raise ValueError(f"larger than {MAX_MESSAGE_BYTES} bytes")
+    return raw.decode("utf-8")
 
 
 def classify_auth_trailer(raw: bytes) -> Tuple[str, bytes, Optional[str]]:
@@ -531,7 +555,9 @@ def quarantine_write_aside(
         suffix = "" if counter == 0 else f".{counter}"
         candidate = dead_letter_dir / f"{base}{suffix}"
         try:
-            fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            # O_BINARY (Windows only): evidence keeps its exact bytes, LF too.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            fd = os.open(str(candidate), flags, 0o600)
         except FileExistsError:
             continue
         with os.fdopen(fd, "wb") as handle:
@@ -772,9 +798,10 @@ def receiver_intake_context(
     The receiver config is an authorized policy read; a config that fails
     policy authorization cannot be allowed to choose its own (weaker)
     verify mode, so the context fails closed to ``enforce`` with the error
-    recorded in ``policy_error``. Resolve the context once per receiver
-    per pass and share it across that pass's `read_verified_inbox_message`
-    calls.
+    recorded in ``policy_error``. The same holds for a config that is
+    enrolled for signing and missing; one that never was means ``off``.
+    Resolve the context once per receiver per pass and share it across that
+    pass's `read_verified_inbox_message` calls.
     """
     receiver_dir = Path(receiver_dir)
     config_path = receiver_dir / "config.yaml"
@@ -785,15 +812,21 @@ def receiver_intake_context(
         "trust_error": None,
         "policy_error": None,
     }
-    if not config_path.is_file():
-        return context
-
     from _oacp_env import resolve_oacp_home
 
     import policy_signing
 
     home = resolve_oacp_home(oacp_dir) if oacp_dir else resolve_oacp_home()
     try:
+        if not config_path.is_file():
+            policy_signing.require_absence_authorized(
+                config_path,
+                home,
+                receiver=receiver,
+                kind=policy_signing.POLICY_KIND_RECEIVER_CONFIG,
+                project=project,
+            )
+            return context
         config, _policy_auth, _raw = policy_signing.load_authorized_policy(
             config_path,
             home,
@@ -823,8 +856,12 @@ def read_verified_inbox_message(
     path: Path,
     context: Dict[str, Any],
     parse: Any,
+    *,
+    containing: bytes = b"",
 ) -> Dict[str, Any]:
     """THE non-gate inbox read: one bounded snapshot, verified before parsed.
+
+    A snapshot without the bytes *containing* is neither verified nor parsed.
 
     *parse* is the caller's ``(raw: bytes, path: Path) -> data`` parser —
     it runs only when the context's mode allows this message to be parsed
@@ -854,6 +891,8 @@ def read_verified_inbox_message(
         result["error"] = str(exc)
         return result
     result["raw"] = raw
+    if containing not in raw:
+        return result
 
     mode = context.get("mode", "off")
     if mode in ("warn", "enforce"):
@@ -903,14 +942,7 @@ def _read_batch_message(path: str) -> bytes:
     """Read one regular-file snapshot without blocking on a FIFO open."""
     if not path:
         raise ValueError("empty input path")
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("message path is not a regular file")
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            return handle.read(MAX_MESSAGE_BYTES + 1)
-    finally:
-        os.close(fd)
+    return read_message_bounded(path)  # as a Path it would lose a "/" at its end
 
 
 def main() -> int:

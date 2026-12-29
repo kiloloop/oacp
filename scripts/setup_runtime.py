@@ -24,6 +24,8 @@ from _oacp_constants import (
     CREATABLE_RUNTIMES,
     _template_path,
     _write_if_missing,
+    is_project_folder_name,
+    project_name_from_marker,
 )
 
 # ── Inline defaults (used when no template file exists) ──────────────────────
@@ -603,11 +605,11 @@ def _detect_project_name(repo_dir: Path) -> Optional[str]:
             try:
                 resolved = marker.resolve()
                 data = json.loads(resolved.read_text(encoding="utf-8"))
-                project_name = data.get("project_name")
-                if project_name:
-                    return project_name
-            except (OSError, json.JSONDecodeError):
-                pass
+            except (OSError, ValueError):
+                continue
+            project_name = project_name_from_marker(data)
+            if project_name is not None:
+                return project_name
     return None
 
 
@@ -654,6 +656,8 @@ def setup_runtime(
         raise ValueError(
             f"Invalid runtime '{runtime}': must be one of {CREATABLE_RUNTIMES}"
         )
+    if project_name is not None and not is_project_folder_name(project_name):
+        raise ValueError("--project must be the name of one folder in projects/")
 
     created_files: List[str] = []
     retired_files: List[str] = []
@@ -844,7 +848,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         repo_dir = detected
 
     # Resolve project name
-    project_name = args.project or _detect_project_name(repo_dir)
+    if args.project is None:
+        project_name = _detect_project_name(repo_dir)
+    else:
+        project_name = args.project.rstrip("/")
     from _oacp_env import resolve_oacp_home
 
     oacp_root = resolve_oacp_home(explicit=args.oacp_dir)

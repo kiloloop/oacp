@@ -444,6 +444,37 @@ class TestQuota(unittest.TestCase):
         errors = validate_agent_card(card)
         self.assertTrue(any("warn_threshold" in e for e in errors))
 
+    def test_whole_numbers_and_limits(self):
+        for block, key, value, valid in (
+            ("availability", "max_concurrent_tasks", 1.5, False),
+            ("availability", "max_concurrent_tasks", float("inf"), False),
+            ("availability", "max_concurrent_tasks", float("nan"), False),
+            ("availability", "max_concurrent_tasks", True, False),
+            ("availability", "max_concurrent_tasks", 2.0, True),
+            ("availability", "max_concurrent_tasks", "3", True),
+            ("quota", "reset_day", 2.7, False),
+            ("quota", "reset_day", 28, True),
+            ("quota", "warn_threshold", float("nan"), False),
+            ("quota", "warn_threshold", "nan", False),
+            ("quota", "warn_threshold", True, False),
+            ("quota", "warn_threshold", 10**400, False),
+            ("quota", "warn_threshold", 1, True),
+            ("quota", "warn_threshold", 0, True),
+        ):
+            with self.subTest(key=key, value=str(value)[:10]):
+                errors = validate_agent_card(_base_card(**{block: {key: value}}))
+                self.assertEqual([key in error for error in errors], [] if valid else [True])
+
+
+class TestKeysThatAreNotText(unittest.TestCase):
+    def test_are_reported(self):
+        skill = {"id": "s", "name": "s", "description": "d", 1: "x", "extra": "x"}
+        errors = validate_agent_card(
+            _base_card(**{"extra": "x", "skills": [skill]}) | {True: "x"}
+        )
+        self.assertIn("unknown field(s): True, extra", errors)
+        self.assertIn("skills[0]: unknown field(s): 1, extra", errors)
+
 
 if __name__ == "__main__":
     unittest.main()

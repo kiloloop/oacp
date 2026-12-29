@@ -7,10 +7,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import random
 import re
 import shutil
+import subprocess
 import sys
-from datetime import datetime
+import time
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -19,6 +23,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
+import autonomy_gate as gate  # noqa: E402
 from autonomy_gate import (  # noqa: E402
     ADMISSION_AXES,
     BREACH_BASES,
@@ -4482,3 +4487,340 @@ def test_checkpoint_declared_intent_reply_on_reply_only_profile_is_already_autho
                 "declared_intent_fields": ["task_profile.sends_oacp_reply"],
             },
         )
+
+
+NEGATION_WORDS = [
+    "no", "not", "do not", "do \t not", "does\u00a0not", "don't", "out of scope", "refrain from",
+    "refrain" + " " * 200 + "from", "out" + " " * 90 + "of" + " " * 170 + "scope", "forbidden",
+    "without", "knot", "nothing", "merge", "merge method", "x" * 50, "y" * 158, "z" * 200,
+    "# Out of scope", "Never:", "#",
+]
+SEPARATORS = [" ", " ", " ", "\n", "\n\n", ". ", ": ", ":\n", "—", "\r\n", "\r", "\x0b", "\u2028"]
+
+
+def test_the_faster_search_for_a_negation_finds_the_same() -> None:
+    """Both only leave out work, so they have to agree with the plain definition."""
+    chance = random.Random(20261223)
+    seen = set()
+    for _ in range(1500):
+        body = "".join(
+            chance.choice(NEGATION_WORDS) + chance.choice(SEPARATORS)
+            for _ in range(chance.randint(1, 12))
+        )
+        for pattern in (gate.NEGATION_PREFIX_RE, gate.BLOCK_NEGATION_PREFIX_RE):
+            for end in (len(body), chance.randint(0, len(body))):
+                plain = pattern.search(body[:end]) is not None
+                assert gate._negated_at_its_end(pattern, body[:end]) is plain, repr(body[:end])
+        for hit in re.finditer("merge", body):
+            line_start = body.rfind("\n", 0, hit.start()) + 1
+            plain = False
+            for line in reversed(body[:line_start].splitlines()):
+                stripped = line.strip()
+                if not stripped:
+                    break
+                if gate.ATX_HEADING_RE.match(line) or stripped.endswith(":"):
+                    plain = gate.BLOCK_NEGATION_PREFIX_RE.search(stripped) is not None
+                    break
+            assert gate._negated_blocks(body)[line_start] is plain, repr(body)
+            seen.add(plain)
+    assert seen == {True, False}
+
+
+def _judge_question(body: str, audit_dir: Optional[Path] = None) -> Dict[str, Any]:
+    message = {
+        "id": "msg-20260905090000-alice-word", "from": "alice", "to": "codex",
+        "type": "question", "priority": "P2", "created_at_utc": "2026-09-05T09:00:00Z",
+        "subject": "s", "body": body,
+    }
+    config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml")
+    config["autonomy"]["allow_without_task_profile"] = ["question"]
+    return gate.evaluate_autonomy(message, config, audit_dir=audit_dir, receiver="codex")
+
+
+def test_a_body_that_repeats_one_word_is_judged_in_time() -> None:
+    started = time.process_time()
+    for word in ("merge ", "do not merge ", "merge\n", "x: merge\n"):
+        assert _judge_question((word * 19_000)[:19_000])["matched_patterns"]
+    assert time.process_time() - started < 4  # a tenth of a second each; it was 1 to 5
+
+
+AUDITED = {
+    "receiver": "codex", "message_id": "msg-20260905090000-alice-word",
+    "decision": "auto_accepted",
+}
+AUDITED_TEXT = yaml.safe_dump(AUDITED)
+OTHER_TEXT = AUDITED_TEXT.replace("alice-word", "alice-other")
+
+
+def _decision_beside(directory: Path, name: str, content: bytes) -> Dict[str, Any]:
+    """The verdict on the message of ``AUDITED`` when this file is in its audit folder."""
+    (directory / name).write_bytes(content)
+    return _judge_question("hello", directory)
+
+
+@pytest.mark.parametrize(
+    "name, text",
+    [
+        (".hidden.yaml", AUDITED_TEXT),
+        ("a.yaml", AUDITED_TEXT.replace("msg-2026", '"\\x6dsg-2026').replace("word", 'word"')),
+        ("a.yaml", AUDITED_TEXT.replace("msg-2026", '"msg-\\\n  2026').replace("word", 'word"')),
+    ],
+    ids=["hidden", "escaped", "two-lines"],
+)
+def test_a_record_that_yaml_can_read_is_found(tmp_path: Path, name: str, text: str) -> None:
+    assert yaml.safe_load(text) == AUDITED
+    decision = _decision_beside(tmp_path, name, text.encode())
+    assert decision["reason_codes"] == ["message_replayed"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        AUDITED_TEXT.encode() + b"note: caf\xe9\n",
+        AUDITED_TEXT.encode("utf-16"),
+        AUDITED_TEXT.encode() + b"day: 2026-13-45\n",
+        AUDITED_TEXT.encode() + b"done: !!bool ''\n",
+    ],
+    ids=["latin-1", "utf-16", "impossible-date", "impossible-bool"],
+)
+def test_a_damaged_record_of_the_same_message_stops_the_gate(
+    tmp_path: Path, content: bytes
+) -> None:
+    with pytest.raises(ValueError, match="cannot read the audit record .*a.yaml"):
+        _decision_beside(tmp_path, "a.yaml", content)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"\x00\x05\x16\x07\xff",
+        OTHER_TEXT.encode() + b"note: caf\xe9\n",
+        OTHER_TEXT.encode() + b"day: 2026-13-45\n",
+    ],
+    ids=["binary", "latin-1", "impossible-date"],
+)
+def test_a_damaged_file_that_cannot_name_the_message_is_skipped(
+    tmp_path: Path, content: bytes
+) -> None:
+    assert _decision_beside(tmp_path, "a.yaml", content)["decision"] == "auto_accepted"
+    # A backslash can spell the ID in another way, so now it may name it.
+    with pytest.raises(ValueError, match="cannot read the audit record .*b.yaml"):
+        _decision_beside(tmp_path, "b.yaml", OTHER_TEXT.encode() + b'day: 2026-13-45\nx: "\\n"\n')
+
+
+def _written_record(
+    tmp_path: Path, decision_last: bool = False, message_id: str = str(AUDITED["message_id"])
+) -> Path:
+    """The record that the gate writes when it accepts a message of codex."""
+    decision = dict(_judge_question("hello", tmp_path), message_id=message_id)
+    assert decision["decision"] == "auto_accepted"
+    path = gate.write_audit_record(
+        tmp_path, decision, config={}, message={"id": message_id},
+        message_path=tmp_path / "m", policy_path=tmp_path / "c", receiver="codex",
+    )
+    if decision_last:  # as in records of schema version 1
+        record = yaml.safe_load(path.read_text(encoding="utf-8"))
+        record["decision"] = record.pop("decision")
+        path.write_text(yaml.safe_dump(record, sort_keys=False), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("decision_last", [False, True])
+def test_a_record_cut_off_anywhere_lets_no_message_in_twice(
+    tmp_path: Path, decision_last: bool
+) -> None:
+    path = _written_record(tmp_path, decision_last)
+    raw, name = path.read_bytes(), str(AUDITED["message_id"])
+    assert _judge_question("hello", tmp_path)["reason_codes"] == ["message_replayed"]
+    line_ends = [match.end() for match in re.finditer(b"\n", raw)][:-1]
+    around_the_id = range(raw.index(b"\nmessage_id:") - 40, raw.index(b"\nmessage_id:") + 60)
+    for size in {
+        *range(0, len(raw), 25), *line_ends, *(end - 1 for end in line_ends),
+        *around_the_id, *range(len(raw) - 30, len(raw)),
+    }:
+        path.write_bytes(raw[:size])
+        try:
+            accepted = gate.prior_auto_accept_exists(name, "codex", tmp_path)
+        except ValueError as exc:
+            assert str(path) in str(exc)
+        else:
+            assert accepted, raw[:size][-40:]
+        assert not gate.prior_auto_accept_exists("msg-20260905090000-alice-other", "codex", tmp_path)
+
+
+@pytest.mark.parametrize("decision_last", [False, True])
+@pytest.mark.parametrize(
+    "message_id",
+    # What is left of these when the end is cut off can have the same file name.
+    ["msg-1.", "msg-1_", "msg-1#", "msg-1\u00e9", "msg-1_.", "msg-1_0123abcd", "msg 1 2", "1.5#",
+     "true_", "2026-02-11_", "1:30_", "x" * 199 + "_"],
+)
+def test_a_record_cut_off_within_its_message_id_stops_the_gate(
+    tmp_path: Path, message_id: str, decision_last: bool
+) -> None:
+    path = _written_record(tmp_path, decision_last, message_id)
+    raw = path.read_bytes()
+    assert gate.prior_auto_accept_exists(message_id, "codex", tmp_path)
+    start = raw.index(b"\nmessage_id:")
+    for size in range(start, raw.index(b"\nconversation_id:")):
+        path.write_bytes(raw[:size])
+        try:
+            assert gate.prior_auto_accept_exists(message_id, "codex", tmp_path), raw[start:size]
+        except ValueError as exc:
+            assert str(path) in str(exc)
+
+
+@pytest.mark.parametrize("receiver", ["", None, 7, ["codex"]])
+def test_a_record_without_a_usable_receiver_stops_the_gate(tmp_path: Path, receiver: Any) -> None:
+    record = dict(AUDITED, receiver=receiver)
+    with pytest.raises(ValueError, match="lacks its receiver or decision"):
+        _decision_beside(tmp_path, "copy.yaml", yaml.safe_dump(record).encode())
+    record = dict(AUDITED, receiver="claude")
+    assert _decision_beside(tmp_path, "copy.yaml", yaml.safe_dump(record).encode())[
+        "decision"
+    ] == "auto_accepted"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [AUDITED_TEXT.encode() + b"note: [\n", AUDITED_TEXT.replace("msg-", "'msg-").encode()],
+    ids=["open-list", "open-quote"],
+)
+def test_a_record_with_broken_syntax_stops_the_gate_for_its_message_only(
+    tmp_path: Path, content: bytes
+) -> None:
+    with pytest.raises(ValueError, match=r"cannot read the audit record .*copy\.yaml: while .* line \d+"):
+        _decision_beside(tmp_path, "copy.yaml", content)
+    other = content.replace(b"alice-word", b"alice-other") + b'x: "\\n"\n'
+    (tmp_path / "copy.yaml").rename(tmp_path / "kept.txt")
+    name = "20260905T090000Z_msg-20260905090000-alice-other.yaml"
+    assert _decision_beside(tmp_path, name, other)["decision"] == "auto_accepted"
+
+
+def test_a_file_named_for_the_message_must_be_its_record(tmp_path: Path) -> None:
+    name = f"20260905T090000Z_{AUDITED['message_id']}"
+    for path in (tmp_path / f"{name}.yaml", tmp_path / f"{name}_0123abcd.yaml"):
+        path.mkdir()
+        with pytest.raises(ValueError, match="not a regular file"):
+            _judge_question("hello", tmp_path)
+        path.rmdir()
+        with pytest.raises(ValueError, match="does not hold the message ID"):
+            _decision_beside(tmp_path, path.name, OTHER_TEXT.encode())
+        assert _decision_beside(tmp_path, path.name, AUDITED_TEXT.encode())["reason_codes"] == [
+            "message_replayed"
+        ]
+        path.unlink()
+    # The names of other messages that begin or end alike are not its names.
+    for other in (f"{name}s.yaml", f"{name}_0123abc.yaml", f"{name.replace('msg', 'x_msg')}.yaml"):
+        assert _decision_beside(tmp_path, other, b"")["decision"] == "auto_accepted"
+
+
+@pytest.mark.parametrize("decision", [None, "", "accepted", ["auto_accepted"], {"a": 1}])
+def test_a_record_without_a_known_decision_stops_the_gate(tmp_path: Path, decision: Any) -> None:
+    content = yaml.safe_dump(dict(AUDITED, decision=decision)).encode()
+    with pytest.raises(ValueError, match="lacks its receiver or decision"):
+        _decision_beside(tmp_path, "copy.yaml", content)
+
+
+def test_two_ids_that_share_a_file_name_keep_their_own_records(tmp_path: Path) -> None:
+    record = dict(AUDITED, message_id="msg 1")
+    (tmp_path / "20260905T090000Z_msg_1.yaml").write_text(yaml.safe_dump(record), encoding="utf-8")
+    assert gate.prior_auto_accept_exists("msg 1", "codex", tmp_path)
+    assert not gate.prior_auto_accept_exists("msg_1", "codex", tmp_path)
+
+
+@pytest.mark.parametrize("message_id", [123, 0, 1.5, True, False, date(2026, 1, 2), b"msg-1"])
+def test_a_message_whose_id_is_not_text_goes_to_the_human(
+    tmp_path: Path, message_id: Any
+) -> None:
+    message = yaml.safe_load(yaml.safe_dump({
+        "id": message_id, "from": "alice", "to": "codex", "type": "question", "priority": "P2",
+        "created_at_utc": "2026-09-05T09:00:00Z", "subject": "s", "body": "hello",
+    }))
+    config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml")
+    config["autonomy"]["allow_without_task_profile"] = ["question"]
+    decision = gate.evaluate_autonomy(message, config, audit_dir=tmp_path, receiver="codex")
+    assert decision["reason_codes"] == ["message_invalid"]
+    assert decision["message_validation_errors"] == [
+        "field 'id' must be text: put it in quotes"
+    ]
+    message["id"] = str(message_id)
+    decision = gate.evaluate_autonomy(message, config, audit_dir=tmp_path, receiver="codex")
+    assert decision["decision"] == "auto_accepted"
+    if message_id:  # accepted by an older version, and now sent again with quotes
+        record = dict(AUDITED, message_id=message_id)
+        (tmp_path / "a.yaml").write_text(yaml.safe_dump(record), encoding="utf-8")
+        decision = gate.evaluate_autonomy(message, config, audit_dir=tmp_path, receiver="codex")
+        assert decision["reason_codes"] == ["message_replayed"]
+
+
+@pytest.mark.parametrize("audited", [True, False])
+@pytest.mark.parametrize("value", ["2026-02-11", "!!binary aGk=", "[2026-02-11]", "123", ".nan"])
+@pytest.mark.parametrize("field", ["id", "from", "type", "conversation_id", "parent_message_id"])
+def test_the_command_reports_a_message_with_odd_values_as_it_records_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], field: str, value: str, audited: bool
+) -> None:
+    fields = {
+        "id": "msg-1", "from": "alice", "to": "codex", "type": "question", "priority": "P2",
+        "created_at_utc": '"2026-09-05T09:00:00Z"', "subject": "s", "body": "hello", field: value,
+    }
+    message, folder = tmp_path / "message.yaml", tmp_path / "autonomy_decisions"
+    message.write_text("".join(f"{k}: {v}\n" for k, v in fields.items()), encoding="utf-8")
+    folder.mkdir()
+    config = FIXTURE_ROOT / "configs" / "auto_review_standard.yaml"
+    arguments = ["--message", str(message), "--config", str(config), "--receiver", "codex"]
+    assert gate.main(arguments + ["--audit-dir", str(folder)] * audited) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["decision"] == "paused"
+    key = {"id": "message_id", "from": "sender", "type": "message_type"}.get(field, field)
+    assert printed[key] == str(yaml.safe_load(value))
+    records = [yaml.safe_load(path.read_text(encoding="utf-8")) for path in folder.glob("*.yaml")]
+    assert [record[key] for record in records] == [printed[key]] * audited
+
+
+def test_the_command_reports_a_task_profile_that_holds_a_date(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    message = tmp_path / "message.yaml"
+    message.write_text(yaml.safe_dump({
+        "id": "msg-1", "from": "alice", "to": "codex", "type": "task_request", "priority": "P2",
+        "created_at_utc": "2026-09-05T09:00:00Z", "subject": "s",
+        "body": "task_profile:\n  target_repo: 2026-02-11\n  2026-02-12: {true: [2026-02-13]}\n",
+    }), encoding="utf-8")
+    config = FIXTURE_ROOT / "configs" / "auto_review_standard.yaml"
+    assert gate.main(["--message", str(message), "--config", str(config), "--receiver", "codex"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["decision"] == "paused"
+    assert printed["task_profile"]["target_repo"] == "2026-02-11"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX named pipes")
+def test_a_named_pipe_in_the_audit_folder_does_not_block(tmp_path: Path) -> None:
+    os.mkfifo(tmp_path / "a.yaml")
+    code = (
+        "import sys, autonomy_gate as gate, finalize_autonomy_record as final\n"
+        "folder = gate.Path(sys.argv[1])\n"
+        "message = {'id': 'msg-1', 'conversation_id': 'conv-1',"
+        " 'created_at_utc': '2026-09-05T09:00:00Z'}\n"
+        "assert gate.find_prior_evaluations(folder, 'codex', 'msg-1') == []\n"
+        "assert gate._prior_thread_grant(message, folder, 'codex') == (None, [])\n"
+        "assert final._live_siblings(folder / 'b.yaml',"
+        " {'receiver': 'codex', 'message_id': 'msg-1'}) == []\n"
+        "assert final.sweep_audit_dir(folder)['records']['a.yaml'][0]['code']"
+        " == 'record_unparsable'\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)], cwd=Path(gate.__file__).parent,
+        timeout=30, capture_output=True, text=True,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_only_the_records_of_the_message_are_parsed(tmp_path: Path, monkeypatch) -> None:
+    for number in range(30):
+        (tmp_path / f"{number}.yaml").write_text(OTHER_TEXT, encoding="utf-8")
+    parsed = []
+    load = yaml.safe_load
+    monkeypatch.setattr(gate.yaml, "safe_load", lambda text: parsed.append(text) or load(text))
+    _decision_beside(tmp_path, "a.yaml", AUDITED_TEXT.encode())
+    assert [text for text in parsed if "message_id" in text] == [AUDITED_TEXT]

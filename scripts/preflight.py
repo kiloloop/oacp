@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import re
 import shutil
 import subprocess
@@ -396,6 +397,18 @@ def check_memory_boundary(repo_root: Path) -> CheckResult:
     )
 
 
+def _unquote_git_name(name: str) -> str:
+    """The real file name behind the way git prints it.
+
+    A name with non-ASCII or special bytes comes in double quotes, with those
+    bytes as C escapes.
+    """
+    if len(name) < 2 or not name.startswith('"') or not name.endswith('"'):
+        return name
+    raw = os.fsencode(name[1:-1]).decode("unicode_escape").encode("latin-1")
+    return os.fsdecode(raw)
+
+
 def _discover_repo_files(repo_root: Path, runner: Runner) -> List[Path]:
     rc, output = runner(["git", "ls-files"], repo_root)
     if rc == 0:
@@ -404,7 +417,7 @@ def _discover_repo_files(repo_root: Path, runner: Runner) -> List[Path]:
             rel = rel.strip()
             if not rel:
                 continue
-            path = repo_root / rel
+            path = repo_root / _unquote_git_name(rel)
             if path.is_file():
                 files.append(path)
         return files
@@ -441,7 +454,9 @@ def check_conflict_markers(repo_root: Path, runner: Runner = run_command) -> Che
             stripped = line.strip()
             if stripped == MARKER_SEPARATOR or stripped.startswith(MARKER_PREFIXES):
                 preview = stripped[:60]
-                hits.append(f"{rel}:{lineno}: {preview}")
+                # A name that is not UTF-8 must still be printable.
+                shown = str(rel).encode("utf-8", "backslashreplace").decode("utf-8")
+                hits.append(f"{shown}:{lineno}: {preview}")
                 if len(hits) >= 20:
                     break
         if len(hits) >= 20:

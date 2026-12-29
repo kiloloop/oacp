@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import sys
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -19,6 +22,7 @@ from message_signing import (  # noqa: E402
     load_signers,
     sign_and_append,
 )
+from message_verify import receiver_intake_context  # noqa: E402
 from oacp_inbox import list_inbox, render_report  # noqa: E402
 from send_inbox_message import build_message_dict, render_yaml  # noqa: E402
 
@@ -319,8 +323,9 @@ def test_envelope_compile_hashes_verified_snapshot(workspace: dict) -> None:
     assert envelope["message_sha256"] == hashlib.sha256(payload).hexdigest()
 
 
+@pytest.mark.parametrize("folder", ["", "archive"])
 def test_parent_lookup_never_inherits_from_held_messages(
-    workspace: dict,
+    workspace: dict, folder: str
 ) -> None:
     from send_inbox_message import find_parent_message
 
@@ -335,7 +340,8 @@ def test_parent_lookup_never_inherits_from_held_messages(
         "subject: parent\n"
         "body: parent body\n"
     ).encode("utf-8")
-    path = workspace["inbox"] / "parent.yaml"
+    path = workspace["inbox"] / folder / "parent.yaml"
+    path.parent.mkdir(exist_ok=True)
     path.write_bytes(parent)
 
     project_dir = workspace["home"] / "projects" / PROJECT
@@ -347,6 +353,16 @@ def test_parent_lookup_never_inherits_from_held_messages(
     )
     found = find_parent_message(project_dir, "dave", "msg-parent")
     assert found == {"conversation_id": "conv-123"}
+
+
+@pytest.mark.parametrize("mode", ["warn", "enforce"])
+def test_a_signature_nested_without_end_is_an_invalid_one(workspace: dict, mode: str) -> None:
+    workspace["config_path"].write_text(_config_text(mode), encoding="utf-8")
+    _write_message(workspace, "a.yaml", signed=True)
+    nested = _write_message(workspace, "b.yaml", signed=False)
+    line = base64.urlsafe_b64encode(b"[" * 12_000).decode("ascii")
+    nested.write_bytes(nested.read_bytes() + f'auth: "{line}"\n'.encode("ascii"))
+    assert sorted(row["auth"] for row in _messages(workspace)) == ["invalid", "verified"]
 
 
 def test_traffic_probe_ignores_unverified_messages(workspace: dict) -> None:
@@ -422,3 +438,155 @@ def test_doctor_readiness_counts_unauthorized_config_as_enforce(
     prefix, _auth = split_signed_message(workspace["config_path"].read_bytes())
     workspace["config_path"].write_bytes(prefix)
     assert _configured_enforce_receivers(project_dir) == ["dave"]
+
+
+def _enroll(workspace: dict) -> None:
+    import trust_cli
+
+    workspace["config_path"].write_text(_config_text("enforce"), encoding="utf-8")
+    assert trust_cli.main(
+        ["sign-policy", "--project", PROJECT, "--agent", "dave",
+         "--oacp-dir", str(workspace["home"])]
+    ) == 0
+
+
+@pytest.mark.parametrize("dangling_link", [False, True])
+def test_missing_config_of_an_enrolled_receiver_fails_closed(
+    workspace: dict, dangling_link: bool
+) -> None:
+    _enroll(workspace)
+    workspace["config_path"].unlink()
+    if dangling_link:
+        workspace["config_path"].symlink_to("gone.yaml")
+    _write_message(workspace, "a.yaml", signed=False, subject=INJECTED_SUBJECT)
+
+    report = list_inbox(PROJECT, agent="dave", oacp_dir=workspace["home"])
+    (agent_report,) = report["agents"]
+    assert agent_report["verify_mode"] == "enforce"
+    assert "is missing" in agent_report["policy_error"]
+    rendered = render_report(report)
+    assert INJECTED_SUBJECT not in rendered
+    assert "is missing but enrolled" in rendered  # says why it is held
+
+
+def test_missing_config_is_found_from_the_folder_alone(workspace: dict) -> None:
+    _enroll(workspace)
+    workspace["config_path"].unlink()
+    context = receiver_intake_context(
+        workspace["receiver_dir"], receiver="dave", oacp_dir=str(workspace["home"])
+    )
+    assert context["mode"] == "enforce"
+
+
+def test_missing_config_is_found_through_a_project_alias(workspace: dict) -> None:
+    _enroll(workspace)
+    workspace["config_path"].unlink()
+    (workspace["home"] / "projects" / "alias").symlink_to(PROJECT)
+    context = receiver_intake_context(
+        workspace["home"] / "projects" / "alias" / "agents" / "dave",
+        receiver="dave",
+        project="alias",
+        oacp_dir=str(workspace["home"]),
+    )
+    assert context["mode"] == "enforce"
+
+
+def test_missing_config_of_a_receiver_that_never_signed_means_off(
+    workspace: dict,
+) -> None:
+    _write_message(workspace, "a.yaml", signed=False)
+    report = list_inbox(PROJECT, agent="dave", oacp_dir=workspace["home"])
+    (agent_report,) = report["agents"]
+    assert agent_report["verify_mode"] == "off"
+    assert agent_report["messages"][0]["subject"] == "hello"
+
+
+def _deny_keys(home: Path) -> None:
+    (home / "keys").chmod(0)
+    if os.access(home / "keys", os.X_OK):
+        pytest.skip("root may look into any folder")
+
+
+def _folder_for_registry(home: Path) -> None:
+    (home / "keys" / "policy_enrollment.json").unlink()
+    (home / "keys" / "policy_enrollment.json").mkdir()
+
+
+def _dangling_registry(home: Path) -> None:
+    (home / "keys" / "policy_enrollment.json").unlink()
+    (home / "keys" / "policy_enrollment.json").symlink_to("gone.json")
+
+
+def _dangling_keys(home: Path) -> None:
+    (home / "keys").rename(home / "unplugged")
+    (home / "keys").symlink_to("not-there")
+
+
+@pytest.mark.parametrize("config", ["missing", "stripped"])
+@pytest.mark.parametrize(
+    "hide", [_deny_keys, _folder_for_registry, _dangling_registry, _dangling_keys]
+)
+def test_enrollment_that_cannot_be_read_holds_the_messages(
+    workspace: dict,
+    hide: Callable[[Path], None],
+    config: str,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """Not the same as no enrollment: Path.is_file() is False for both."""
+    from oacp_watch import main as watch_main
+
+    _enroll(workspace)
+    if config == "missing":
+        workspace["config_path"].unlink()
+    else:
+        workspace["config_path"].write_text(_config_text("off"), encoding="utf-8")
+    _write_message(workspace, "a.yaml", signed=False, subject=INJECTED_SUBJECT)
+    keys = workspace["home"] / "keys"
+    try:
+        hide(workspace["home"])
+        report = list_inbox(PROJECT, agent="dave", oacp_dir=workspace["home"])
+        capsys.readouterr()
+        assert watch_main(
+            ["--agent", "dave", "--project", PROJECT, "--since", "epoch",
+             "--oacp-dir", str(workspace["home"])]
+        ) == 0
+    finally:
+        if not keys.is_symlink():
+            keys.chmod(0o700)
+    (agent_report,) = report["agents"]
+    assert agent_report["verify_mode"] == "enforce"
+    assert "registry" in agent_report["policy_error"]
+    assert INJECTED_SUBJECT not in render_report(report)
+    watched = capsys.readouterr().out
+    assert "held" in watched and INJECTED_SUBJECT not in watched
+
+
+def test_no_keys_folder_means_never_enrolled(workspace: dict) -> None:
+    (workspace["home"] / "keys").rename(workspace["home"] / "elsewhere")
+    _write_message(workspace, "a.yaml", signed=False)
+    for link in (False, True):  # a link to a folder without a registry too
+        if link:
+            (workspace["home"] / "keys").symlink_to("elsewhere")
+        report = list_inbox(PROJECT, agent="dave", oacp_dir=workspace["home"])
+        assert report["agents"][0]["verify_mode"] == "off"
+        assert "policy_error" not in report["agents"][0]
+
+
+@pytest.mark.parametrize("error", [PermissionError(13, "denied"), RuntimeError("loop")])
+def test_missing_config_fails_closed_when_enrollment_cannot_be_told(
+    workspace: dict, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    import policy_signing
+
+    def fail(*_args, **_kwargs) -> bool:
+        raise error
+
+    monkeypatch.setattr(policy_signing, "policy_enrolled", fail)
+    context = receiver_intake_context(
+        workspace["receiver_dir"],
+        receiver="dave",
+        project=PROJECT,
+        oacp_dir=str(workspace["home"]),
+    )
+    assert context["mode"] == "enforce"
+    assert "cannot be told" in context["policy_error"]

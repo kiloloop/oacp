@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import subprocess
@@ -81,6 +82,18 @@ class TestGuard(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("must not contain", result.stderr)
+
+    def test_empty_project_name_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            projects = Path(tmp, "projects")
+            projects.mkdir()
+            env = {**os.environ, "OACP_HOME": tmp}
+            result = subprocess.run(
+                [BASH, SCRIPT, ""], capture_output=True, text=True, env=env
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("project name must not be empty", result.stderr)
+            self.assertEqual(list(projects.iterdir()), [])
 
     def test_repo_without_value_errors(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -384,6 +397,179 @@ class TestSymlinks(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("broken symlink", result.stdout)
             self.assertIn("1 warnings", result.stdout)
+
+
+def tree(root: str) -> list:
+    return sorted(
+        (str(path.relative_to(root)), path.is_symlink()) for path in Path(root).rglob("*")
+    )
+
+
+class TestLinkEdgeCases(unittest.TestCase):
+    """--link never replaces real files, and is checked before anything changes."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = os.path.realpath(tmp.name)
+        self.root = make_workspace(self.tmp)
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(self.repo, "docs", "api"))
+        Path(self.repo, "README.md").write_text("readme", encoding="utf-8")
+        self.artifacts = os.path.join(self.root, "artifacts")
+        os.makedirs(self.artifacts)
+
+    def link(self, *links: str, repo: str | None = None, cwd: str | None = None):
+        args = ["--repo", repo or self.repo]
+        for link in links:
+            args += ["--link", link]
+        before = os.getcwd()
+        os.chdir(cwd or before)
+        try:
+            return run_update(self.root, *args)
+        finally:
+            os.chdir(before)
+
+    def artifact(self, name: str) -> str:
+        return os.path.join(self.artifacts, name)
+
+    def test_real_folder_and_file_are_left_as_they_are(self):
+        os.makedirs(self.artifact("docs"))
+        Path(self.artifact("notes")).write_text("mine", encoding="utf-8")
+        run_update(self.root)
+        before = tree(self.artifacts)
+        result = self.link("docs:docs", "docs:notes")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.count("left as it is"), 2)
+        self.assertEqual(tree(self.artifacts), before)
+        self.assertEqual(Path(self.artifact("notes")).read_text(encoding="utf-8"), "mine")
+
+    def test_single_file_can_be_linked(self):
+        result = self.link("README.md:README.md")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(
+            os.readlink(self.artifact("README.md")), os.path.join(self.repo, "README.md")
+        )
+
+    def test_relative_repo_gives_a_working_link(self):
+        for repo, cwd in (
+            ("repo", self.tmp), (".", self.repo), ("../repo", self.repo), ("./repo/", self.tmp)
+        ):
+            with self.subTest(repo=repo):
+                result = self.link("docs:docs", repo=repo, cwd=cwd)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(
+                    os.readlink(self.artifact("docs")), os.path.join(self.repo, "docs")
+                )
+
+    def test_repaired_link_is_no_warning(self):
+        os.symlink("/nonexistent/path", self.artifact("docs"))
+        dry = run_update(self.root, "--repo", self.repo, "--link", "docs:docs", "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stdout)
+        self.assertFalse(os.path.exists(self.artifact("docs")))
+        result = self.link("docs:docs")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("broken symlink", result.stdout)
+
+    def test_link_into_a_subfolder(self):
+        for _ in range(2):
+            result = self.link("docs:new/place/docs/")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                os.readlink(self.artifact("new/place/docs")), os.path.join(self.repo, "docs")
+            )
+
+    def test_link_whose_source_is_gone_is_a_warning(self):
+        links = ("docs:docs", "docs:nested/docs")
+        self.assertEqual(self.link(*links).returncode, 0)
+        os.rename(os.path.join(self.repo, "docs"), os.path.join(self.repo, "moved"))
+        for link in links:
+            with self.subTest(link=link):
+                result = self.link(link)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(os.path.join(self.repo, "docs"), result.stdout)
+        self.assertIn("2 warnings", self.link(*links).stdout)
+
+    def test_dry_run_foresees_a_link_through_another_spelling(self):
+        for extra in (["--dry-run"], []):
+            result = run_update(
+                self.root, "--repo", self.repo, "--link", "docs:parent",
+                "--link", "docs:.//parent/./x", *extra,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("not linked: artifacts/parent/x", result.stdout)
+
+    def test_link_through_another_link_does_not_reach_the_repo(self):
+        before = tree(self.repo)
+        for extra in (["--dry-run"], [], []):
+            result = run_update(
+                self.root, "--repo", self.repo, "--link", "docs:docs",
+                "--link", "README.md:docs/README.md", *extra,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("leads out of artifacts/", result.stdout)
+            self.assertEqual(tree(self.repo), before)
+
+    def test_link_through_a_link_that_stays_inside(self):
+        os.makedirs(self.artifact("v2"))
+        os.symlink("v2", self.artifact("current"))
+        result = self.link("docs:current/docs")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(os.path.islink(self.artifact("v2/docs")))
+
+    def test_link_through_a_broken_link(self):
+        os.symlink("gone", self.artifact("current"))
+        result = self.link("docs:current/docs")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("nowhere", result.stdout)
+
+    def test_module_names_in_the_current_folder_do_no_harm(self):
+        for name in ("shutil", "secrets"):
+            Path(self.repo, f"{name}.py").write_text("KEY = 1\n", encoding="utf-8")
+        result = self.link("docs:docs", cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_invalid_link_changes_nothing(self):
+        before = tree(self.root)
+        for link in (
+            "docs", ":all", "docs:", ":", "docs:../x", "docs:a/../../x", "docs:..", "docs:/x",
+            "docs:.", "docs:./", "docs:./.",
+        ):
+            with self.subTest(link=link):
+                result = self.link("docs:good", link)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("--link", result.stderr)
+                self.assertEqual(tree(self.root), before)
+        self.assertEqual(self.link("docs:.docs", "docs:...").returncode, 0)
+
+    def test_link_without_repo_changes_nothing(self):
+        before = tree(self.root)
+        self.assertEqual(run_update(self.root, "--link", "docs:docs").returncode, 2)
+        self.assertEqual(tree(self.root), before)
+
+
+class TestWorkspaceJson(unittest.TestCase):
+    """A write that fails midway keeps the old workspace.json."""
+
+    def test_failed_write_keeps_the_old_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_workspace(tmp)
+            self.assertEqual(run_update(root).returncode, 0)
+            target = Path(root, "workspace.json")
+            data = json.loads(target.read_text(encoding="utf-8"))
+            target.write_text(json.dumps({**data, "note": "x" * 40000}), encoding="utf-8")
+            before = target.read_bytes()
+            # A file size limit stands in for a full disk.
+            result = subprocess.run(
+                [BASH, "-c", 'ulimit -f 20; trap "" XFSZ; exec "$@"', "_",
+                 BASH, SCRIPT, "testproj"],
+                capture_output=True, text=True, env={**os.environ, "OACP_HOME": tmp},
+            )
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("cannot write", result.stderr)
+            self.assertEqual(target.read_bytes(), before)
+            self.assertEqual(list(Path(root).glob(".workspace.json.*")), [])
+            self.assertEqual(run_update(root).returncode, 0)
 
 
 class TestExistingRoster(unittest.TestCase):

@@ -190,6 +190,12 @@ while true; do
 done
 ```
 
+Every id leaves a small cursor file in the project's `state/watch/` folder.
+`oacp watch ... --drop-unused-state 30d` deletes the ones of that agent that no
+watcher has used for 30 days. Watchers that share one cursor take turns, so
+only one of them prints a given message. A watcher that is stopped while it
+prints can print the same message again on its next run.
+
 ## 7. Reply
 
 Send a response back:

@@ -469,6 +469,62 @@ protocol:
             from setup_runtime import _detect_project_name
             self.assertEqual(_detect_project_name(repo_dir), "from-oacp")
 
+    def test_only_the_name_of_one_folder_counts(self) -> None:
+        for name in (
+            "../../../x", "/tmp/x", "a\\b", ".x", "a\nb", "demo\n", "x" * 256, "/", "", None, ["x"],
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmpdir:
+                repo_dir = Path(tmpdir) / "repo"
+                repo_dir.mkdir()
+                (repo_dir / ".oacp").write_text(json.dumps({"project_name": name}))
+                argv = ["claude", "--repo-dir", str(repo_dir), "--oacp-dir", tmpdir]
+                if isinstance(name, str):
+                    err = io.StringIO()
+                    with mock.patch("sys.stderr", err):
+                        code = setup_runtime_module.main([*argv, "--project", name])
+                    self.assertEqual(code, 1)
+                    self.assertIn("must be the name of one folder", err.getvalue())
+                    self.assertEqual([p.name for p in repo_dir.iterdir()], [".oacp"])
+                with mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(setup_runtime_module.main(argv), 0)
+                agents = repo_dir / ".claude" / "agents"
+                self.assertEqual([p.name for p in agents.iterdir()], ["<project>.md"])
+                self.assertEqual([p.name for p in Path(tmpdir).iterdir()], ["repo"])
+
+    def test_folder_name_is_used_as_it_is(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir = Path(tmpdir) / "repo"
+            repo_dir.mkdir()
+            for name in ("demo ", "My project", 2048, 0, "demo/"):
+                (repo_dir / ".oacp").write_text(json.dumps({"project_name": name}))
+                self.assertEqual(
+                    setup_runtime_module._detect_project_name(repo_dir), str(name).rstrip("/")
+                )
+            with mock.patch("sys.stdout", io.StringIO()):
+                code = setup_runtime_module.main(
+                    ["codex", "--repo-dir", str(repo_dir), "--oacp-dir", tmpdir, "--project", "demo/"]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("--project demo ", (repo_dir / ".codex" / "hooks.json").read_text())
+
+    def test_next_marker_counts_when_the_first_is_unusable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_dir = Path(tmpdir)
+            (repo_dir / "workspace.json").write_text(json.dumps({"project_name": "demo"}))
+            for name in ("../x", ["demo2"], {"demo2": 1}, True, None):
+                (repo_dir / ".oacp").write_text(json.dumps({"project_name": name}))
+                self.assertEqual(setup_runtime_module._detect_project_name(repo_dir), "demo")
+            for content in (b"[]", b"\xff"):
+                (repo_dir / ".oacp").write_bytes(content)
+                self.assertEqual(setup_runtime_module._detect_project_name(repo_dir), "demo")
+            with mock.patch("sys.stderr", io.StringIO()):
+                for option in ("/", ""):
+                    argv = ["codex", "--repo-dir", tmpdir, "--project", option]
+                    self.assertEqual(setup_runtime_module.main(argv), 1)
+            self.assertEqual(
+                sorted(path.name for path in repo_dir.iterdir()), [".oacp", "workspace.json"]
+            )
+
     def test_claude_without_project_uses_placeholder(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             repo_dir = Path(tmpdir)

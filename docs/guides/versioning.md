@@ -14,9 +14,10 @@ The `oacp-cli` package follows semantic versioning:
 ## Where the Version Lives
 
 `pyproject.toml` is the single source of truth. `oacp/__init__.py` resolves
-`__version__` at runtime via `importlib.metadata`, so `oacp --version` always
-reports the installed package version — the version number itself is edited in
-exactly one file (the release-bump PR also adds the matching `CHANGELOG.md`
+`__version__` at runtime: in a source checkout from that file, otherwise via
+`importlib.metadata`. So `oacp --version` always reports the version of the code
+that runs, also when another version is installed beside a checkout. The version
+number itself is edited in exactly one file (the release-bump PR also adds the matching `CHANGELOG.md`
 section, see below). The protocol contract carries a separate stamp,
 `SPEC_VERSION` in `scripts/_oacp_constants.py`, which moves only under the
 contract-version rule in

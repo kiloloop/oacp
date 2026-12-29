@@ -37,6 +37,7 @@ autonomy:
     - brainstorm_request
   private_repo_allowlist:
     - example-org/private-repo
+  allow_private_reviews: false
   continuation_grants:
     enabled: false
 envelope:
@@ -46,28 +47,26 @@ envelope:
       env: [OACP_DONE_TYPE]
 ```
 
-`envelope.trusted_scripts` (optional) pins scripts the receiver's runtime
-adapter may run as `bash <script>` under an active envelope without
-escalating. Each entry names a script by absolute or `~/`-rooted `path`, the
-`sha256` of its bytes, and optionally `env`, the assignment names a caller
-may prefix (`OACP_DONE_TYPE=… bash <script>`); names that retarget a script
-are refused: the script shells' startup files and function or module paths
-(`ENV`, `BASH_ENV`, `ZDOTDIR`, `FPATH`, `MODULE_PATH`, …), loader and
-interpreter paths (`LD_*`, `DYLD_*`, `PYTHON*`, …), the programs a tool execs
-(`PAGER`, `EDITOR`, `*_ASKPASS`, …) and the homes, identities and
-configuration a tool reads (`PATH`, `HOME`, `TMPDIR`, `XDG_*`, `GH_*`,
-`GIT_*`, `OACP_HOME`, …; the compiler's `RETARGETING_ENV_NAMES` and
-`RETARGETING_ENV_PREFIXES` are the list). A pin is the human's review of
-those exact bytes: the compiler carries the list into the envelope, the
-adapter allows the call only while the file still hashes to its pin, and a
-malformed entry fails compilation (`envelope_compile_error`). A literal
-script that carries no pin asks as not registered: the adapter never reads
-an unpinned script's text, so the pin is the one review a script version
-gets, and `oacp trust pin-script <path> --project <p> --agent <r>` records
-it (appending or refreshing the entry) and re-signs the config. The
-admission gate ignores the block; `oacp doctor --project <p>` reports a
-malformed entry, a pinned file that is missing, and a pin whose digest no
-longer matches the file.
+`envelope.trusted_scripts` (optional) records sha256 pins of scripts in the
+receiver's signed config. Each entry names a script by absolute or
+`~/`-rooted `path`, the `sha256` of its bytes, and optionally `env`, a list
+of assignment names; names that retarget a script are refused: the script
+shells' startup files and function or module paths (`ENV`, `BASH_ENV`,
+`ZDOTDIR`, `FPATH`, `MODULE_PATH`, …), loader and interpreter paths (`LD_*`,
+`DYLD_*`, `PYTHON*`, …), the programs a tool execs (`PAGER`, `EDITOR`,
+`*_ASKPASS`, …) and the homes, identities and configuration a tool reads
+(`PATH`, `HOME`, `TMPDIR`, `XDG_*`, `GH_*`, `GIT_*`, `OACP_HOME`, …; the
+compiler's `RETARGETING_ENV_NAMES` and `RETARGETING_ENV_PREFIXES` are the
+list). A pin is the human's review of those exact bytes. The compiler
+validates the block and carries it into the envelope, and a malformed entry
+fails compilation (`envelope_compile_error`). No runtime adapter consults
+the pins: the Claude adapter does not read `Bash`, so a script runs under
+the harness's own permission flow whether or not it is pinned.
+`oacp trust pin-script <path> --project <p> --agent <r>` records a pin
+(appending or refreshing the entry) and re-signs the config. The admission
+gate ignores the block; `oacp doctor --project <p>` reports a malformed
+entry, a pinned file that is missing, and a pin whose digest no longer
+matches the file.
 
 When config is absent, receivers behave as `always_pause`. A present config
 that omits the `autonomy` block entirely, such as a signing-only config,
@@ -100,6 +99,84 @@ main pushes and other non-demotable action phrases. There is intentionally no
 separate task-profile field: ordinary branch pushes supporting an allowlisted
 private PR artifact are part of `external_side_effects`, while direct main
 pushes remain hard stops.
+
+## Private reviews
+
+Starting with 0.5.5, a receiver may start a review without asking the
+human for each round. The setting is off when absent or `false`. To enable
+it for a receiver:
+
+1. Upgrade its gate, finalizer and review workflow together. Reconcile open
+   PRs with earlier approvals, holds and review history. Older receipts lack
+   a PR binding. Preserve them and keep an uncertain PR on manual review.
+2. In that receiver's `agents/<receiver>/config.yaml`, check its own
+   `autonomy.private_repo_allowlist` against live private base repositories.
+   Keep the list specific to that profile. The rule requires
+   `autonomy.default_mode: auto_review` and `signing.verify_mode: enforce`.
+   Set `autonomy.allow_private_reviews: true` only for the chosen receiver.
+3. Run `oacp trust sign-policy --project <project> --agent <receiver>` and
+   `oacp doctor --project <project>`. A verified policy takes effect on the
+   next eligible request. Repeat per profile. To disable, set the switch to
+   `false` and sign again. No shared list or global switch applies.
+
+The gate checks the signed policy and verified message in the canonical
+receiver workspace. A structured `review_request` must name a single receiver,
+a different sender, a conversation, an allowlisted `repo` (case insensitive)
+and positive integer `pr` matching `related_pr`. Keep review actions in
+`side_effects`. Omission allows a findings packet and the OACP reply.
+`comments_on_github` and `submits_github_review` each require a declaration.
+This review-specific permission is independent of the ordinary task
+artifact setting. It cannot grant a verdict, commit, merge, issue or
+deployment. The envelope caps each invocation at 25 minutes and two files
+or the receiver's lower thresholds. Checkpoints and finalization still apply.
+
+A policy admission records `private_review_accepted`,
+`scope_envelope_source: private_review` and a `review` mapping with
+`repo`, `pr`, `round`, `effective_round`, `max_rounds` and `side_effects`.
+It creates no continuation grant. On the same PR, earlier human grants
+can only narrow this rule, even in another conversation or after disabling
+grant recognition. The smallest round cap applies. The receipt records
+tighter time and file bounds in `review.prior_limits`. An expired, revoked
+or insufficient grant blocks automatic work, including requests for a
+type or action outside that grant.
+Without the switch, generic grant recognition is unchanged. With it, also
+supply the PR binding on a grant that invokes a standalone
+`review_addressed`. The switch itself never starts work from that message.
+
+The gate records identifiable manual reviews too. If a request only
+identifies a PR number, the receipt retains `review.pr` for holds across
+repositories. A conflicting body number is retained as `review.body_pr`
+and both numbers are held. Neither number alone grants permission or
+consumes a slot. This protects a human refusal when a corrected request
+later supplies a valid repository and number.
+
+Counting and admission are serialized by receiver across threads, senders
+and heads. Each unique admitted message with a full PR identity reserves
+a slot, including an approved request awaiting work. Unstarted sender withdrawals
+and superseded unstarted requests consume none. Declines, denied grants,
+human cancellations, unresolved holds and pending review requests awaiting
+a decision stop automatic starts, even with a thread grant. A human can
+decide the paused invocation separately. The effective round is at least
+the declared round, the applicable grant floor and one plus the number of
+occupied slots. Honor a lower request or project limit. A third blocking
+result goes to the human. Never start a fourth review automatically.
+
+To stop an admitted round that is still pending, record the human's
+cancellation with `oacp autonomy finalize <record> --final-state cancelled
+--cancelled-by human --cancelled-at <UTC>` and the required
+[actuals](#audit-events). This holds further starts on that PR. Between
+rounds, leave completed records closed. Keep a human hold in the review
+workflow and check it before starting the next round. To stop starts at
+the gate, remove the repository from this receiver's allowlist or disable
+the rule and re-sign the policy. Both changes have wider scope. There is
+no separate per-PR hold command for a completed round.
+
+Before working and before outward actions the reviewer checks the expected
+author, current policy, actual private visibility, PR, live head, previous
+rounds and any human no or hold (including decisions outside this store).
+Hold if uncertain. Use only a fresh persisted admission matching the
+verified message. A replay or adopted receipt cannot start a second worker.
+See the [review workflow](review_loop.md#round-limits).
 
 ## Message Fields
 
@@ -136,7 +213,7 @@ as `brainstorm_request`, may auto-accept without the block.
 
 | Optional profile field | Meaning |
 | --- | --- |
-| `expected_pauses` | List of pause reason codes the sender expects to fire, for example `[estimated_minutes_exceeds_threshold, merges_pr_pause]`. Advisory only: unknown codes or malformed values produce declaration warnings, not new admission reasons. Existing safety checks still apply to the whole message. See [pause classification](#pause-classification). |
+| `expected_pauses` | List of pause reason codes the sender expects to fire, for example `[estimated_minutes_exceeds_threshold, merges_pr_pause]`. Advisory only: unknown codes or malformed values produce declaration warnings, not new admission reasons. The one exception is a profile with [too many values or levels](inbox_outbox.md#validation-boundary), where these count too. Existing safety checks still apply to the whole message. See [pause classification](#pause-classification). |
 
 `expected_files_touched` counts distinct deliverable files only: files created
 or modified as part of the requested outcome or a review-required correction.
@@ -181,7 +258,7 @@ an exempt type reaches continuation-grant evaluation, since a default
 envelope declares nothing).
 
 Every decision names its envelope's origin in `scope_envelope_source`
-(`task_profile`, `default_profileless`, or `continuation_grant` for a review
+(`task_profile`, `default_profileless`, `private_review`, or `continuation_grant` for a review
 invocation bounded by its standing grant; null only on a pause taken before
 envelope construction). No admitted message type is
 envelope-exempt — the exempt set is empty — and `scope_envelope: null` on
@@ -492,7 +569,7 @@ result:
 message_sha256: dff1bbf4bb1391bcc7d4ca7001584b95356a11ce3d3b20d370429ddb817228c7
 policy_sha256: df24bfe975e7579401a159cd636c43b93a3bbd28e7f1c3d62a994ff005166ef9
 schema_version: 2
-spec_version: 0.5.3
+spec_version: 0.5.5
 evaluator:
   source: scripts/autonomy_gate.py
   content_sha256: <sha256 of evaluator file bytes>
@@ -574,6 +651,16 @@ code `policy_auth_invalid` before any gate consumes the config.
 Audit `schema_version: 2` adds thread identity and the structured
 `result.human_outcome` block. Recorders may upgrade a v1 audit to v2 when the
 first human outcome is written; standing grants trust only v2 records.
+
+To find earlier records of a message, the gate parses only the files that may
+belong to it: those with its ID in their name or text, or with a backslash, which
+can spell the ID in another way. One of these that is damaged stops the gate, and
+nothing is recorded, because it cannot say whether the message was accepted
+before. Damaged means that the file cannot be read as YAML, or that its message ID,
+receiver or decision is missing or cut short. Restore it, or move it away once you
+know the answer. A damaged record whose name and text belong to another message
+does not stop the gate; `oacp doctor` reports it. For an ID that is not like
+`msg-1`, the gate parses every record, and any that is not readable YAML stops it.
 
 | Optional audit evidence | Meaning |
 | --- | --- |
@@ -1033,7 +1120,7 @@ work (`pending` — still running, or finished but not yet finalized) from
 finalized work (`done`). A `done` record with no `completed_at_utc` is a
 legacy receipt born under the earlier admission shape: the validator flags
 it with the advisory `legacy_born_done_unfinalized`, `oacp doctor` counts it
-in the receiver's advisory row, and it stays valid and open to exactly one
+as harmless history, and it stays valid and open to exactly one
 finalization. Readers key completion on that stamp, never on `done` alone.
 
 **Invariants (terminal ⇒ not paused).** Finalizing `done` requires: a
@@ -1191,11 +1278,14 @@ reports pinned finding codes (`off_enum_completion_kind`,
 `noncanonical_checkpoint_axis`, `terminal_missing_actuals`,
 `terminal_missing_work_started_at`, `legacy_born_done_unfinalized`), and
 `oacp doctor` sweeps every receiver's audit directory with the same
-checks. A directory sweep (`--sweep`, and doctor) reports the repeated
+checks. The finalizer's directory sweep (`--sweep`) reports the repeated
 legacy `terminal_missing_work_started_at` advisories as one aggregated
 line per code — the records stay byte-preserved and `--json` keeps the
 per-record detail — so advisories of every other code surface
-individually. Duplicate YAML keys are refused
+individually. Doctor counts all four advisories listed above in one line per
+code, without a warning and without the per-record detail: they only say what an older writer did not record or
+named differently. `admission_outcome_replaced_by_checkpoint_clear` still
+warns there, because a human decision was lost. Duplicate YAML keys are refused
 outright — plain YAML loading silently keeps the later value. The
 fixture set lives in `tests/conformance/autonomy/records/`.
 
@@ -1238,6 +1328,11 @@ families are:
   `hard_stop_external_side_effect`, `hard_stop_sensitive_scope`,
   `hard_stop_content_sensitivity`, `file_scope_ambiguous`, and
   `lexical_advisory`;
+- private review admission uses `private_review_accepted` for a start,
+  `private_review_unverified` for missing verification or a noncanonical
+  store, `private_review_ineligible` for an unsupported request,
+  `private_review_held` for a prior refusal or hold, and
+  `private_review_round_exceeded` for exhausted rounds.
 - continuation/checkpoint and success codes pinned by the executable fixtures
   under `tests/conformance/autonomy/`: `continuation_grant_accepted`,
   `continuation_grant_denied`, `continuation_grant_ignored_disabled`,
@@ -1713,10 +1808,11 @@ grant those additional effects.
 
 ## Envelope Compilation (Phase 2)
 
-Phase 2 turns the declared `task_profile` from reviewed intent into enforced
-runtime constraints. After a message is admitted (auto-accepted, or paused
-and then human-approved), the receiver compiles the profile plus its own
-autonomy config into a runtime envelope:
+Phase 2 compiles the declared `task_profile` into a runtime envelope. The
+runtime adapter enforces the envelope's file-tool constraints; the rest is
+the declaration the receiver works to and its audit record reports. After a
+message is admitted (auto-accepted, or paused and then human-approved), the
+receiver compiles the profile plus its own autonomy config:
 
 ```
 oacp envelope compile <message.yaml> --receiver <agent> \
@@ -1728,9 +1824,9 @@ enforcement state it compiled (see Enforcement recording below); the
 record and the envelope then tell one story.
 
 **Admitted public-visibility tasks are the one explicit exception.** A
-compiled `public_visibility: true` envelope denies the entire chain the
-human just approved — the runtime adapter has no post-approval carve-out —
-so for a public task whose admission audit records a human outcome of
+public task's outward actions run through `Bash`, which the runtime adapter
+does not read, so an envelope adds nothing specific to public visibility.
+For a public task whose admission audit records a human outcome of
 `approved`/`modified`, the receiver passes that record to the compiler:
 
 ```
@@ -1765,8 +1861,7 @@ never the bound": for approved public work the **human is the bound**,
 and the exception retires when a post-approval envelope path (compile
 consuming the recorded approval into a workable public envelope) ships.
 Private tasks, and public tasks without a matching eligible record, are
-entirely unaffected: the fail-closed compile below still runs, and an
-unapproved public envelope still denies at the hook.
+entirely unaffected: the fail-closed compile below still runs.
 
 The envelope is written to
 `agents/<receiver>/state/active_envelope.json`:
@@ -1774,7 +1869,7 @@ The envelope is written to
 ```json
 {
   "envelope_version": 1,
-  "spec_version": "0.5.3",
+  "spec_version": "0.5.5",
   "compiler": "envelope_compiler.py",
   "compiled_at_utc": "2026-07-12T02:00:00Z",
   "project": "my-project",
@@ -1821,12 +1916,14 @@ Compilation rules:
   receiver config — fails compilation, and the receiver pauses the task with
   reason code `envelope_compile_error` instead of executing unenforced.
 - The compiler reuses the gate evaluator's normalization and pattern
-  constants directly, so admission spec and runtime enforcement cannot drift.
+  constants directly, so the admission spec and the compiled envelope cannot
+  drift.
 - The receiver-side `private_repo_allowlist` and `envelope.trusted_scripts`
-  pins are embedded at compile time; runtime enforcement never trusts sender
-  declarations alone.
+  pins are embedded at compile time from the receiver's own config, never
+  from a sender's declarations.
 - Granular side-effect fields absent from a legacy profile compile to
-  `false`. `counters` are runtime state and always start empty.
+  `false`. `counters` is carried for compatibility and stays empty: the adapter
+  keeps no counter.
 - **Adapter detection.** `enforcement` is earned, not assumed. The
   compiler resolves the receiver's runtime from its agent card
   (`agents/<receiver>/agent_card.yaml` → `runtime:`) and detects that
@@ -1875,266 +1972,99 @@ adapter is a PreToolUse hook (`oacp-envelope-hook`, matcher
 Per-task constraints live only in the compiled envelope file — no per-task
 settings mutation, effective mid-session, and a strict no-op while no
 envelope is active. The receiver compiles the envelope at task pickup and
-clears it (`oacp envelope clear`) at completion; the adapter sanctions that
-completion clear against the task's audit record (see below), so the
-enforcement window can be exited from inside the session exactly once the
-task lifecycle is over.
+clears it (`oacp envelope clear`) at completion.
+
+The adapter judges a call by a field of the call, never by reading a
+command. The path an `Edit`, `Write` or `NotebookEdit` names is such a
+field, and those calls are gated. A `Bash` call passes unread: what a shell
+command will do cannot be decided from its text, so the harness's own
+permission flow and sandbox are the controls on it. The capabilities a
+profile declares for shell-borne actions — commits, pushes, PR and issue
+mutations, merges, destructive operations, the repository allowlist and
+`target_repo` — are declarations the receiver works to and its audit record
+reports, not bounds this adapter enforces.
 
 Enforcement is **session-scoped** when the envelope carries a session
-binding: a tool call from a different harness session gets pre-envelope
-behavior — no classification, no `files_touched` accounting — so a
-concurrent interactive session in the same repository neither inherits the
-dispatched task's constraints nor consumes its file budget. The scope never
-silently narrows: an unbound envelope enforces every session in the
-(project, agent) workspace exactly as before, and a caller the harness gave
-no session id is enforced even under a bound envelope (it cannot be proven
-foreign). A foreign session still cannot mutate the shared envelope state;
-only provably read-only inspection is exempt. The `oacp envelope show`
-inspection grammar recognizes argparse-equivalent value options in both
-`--option value` and `--option=value` forms, plus unambiguous long-option
-abbreviations and help flags, while unknown options continue to fail closed.
+binding: a file-tool call from a different harness session gets
+pre-envelope behavior, so a concurrent interactive session in the same
+repository does not inherit the dispatched task's constraints. The scope
+never silently narrows: an unbound envelope enforces every session in the
+(project, agent) workspace, and a caller the harness gave no session id is
+enforced even under a bound envelope (it cannot be proven foreign). A
+foreign session still may not write the receiver's `state/` directory,
+which holds the envelope that protects the bound session.
 
 Runtime decisions:
 
-- **deny** — the call breaches a declared-false capability (destructive
-  tokens — except one inside a literal quoted pattern operand of `grep`,
-  `rg`, `awk` or `sed -n` (single quotes, or double quotes carrying no live
-  expansion), directly or under `xargs` / `find -exec`, judged at that
-  operand's own position: data the program matches against its input. The
-  token in command position, in an unquoted word, in a heredoc body, inside
-  a `$(…)` within the quotes, in an awk program with a redirect, pipe,
-  `system`, `getline` or `@` directive, in a sed script outside the
-  print-only grammar, or in any other program's operand still denies —
-  undeclared commits/pushes/PR mutations, undeclared merges or
-  issue filing, secret-class or dependency-manifest writes — including
-  determinable Bash write targets such as redirects and common writer
-  programs), targets a repo outside the embedded allowlist or pinned
-  `target_repo`, pushes to a protected branch or with bulk-ref flags
-  (`--mirror`, `--all`, `--delete`), is a GitHub mutation outside every
-  allow class (releases, repo/gist/secret mutations, non-create label
-  management), or attempts envelope self-modification (`oacp envelope
-  compile` from inside the enveloped session — always; `oacp envelope
-  clear` until the task's audit record shows a terminal outcome).
-  The GitHub allow classes mirror the granulars: `gh pr merge` requires a
-  declared `merges_pr`; `gh issue create/edit/close` and `gh label create`
-  require a declared `files_issues`; both remain subject to the repo
-  allowlist/visibility gate. That gate judges the repository gh will
-  actually mutate: every repository selector on the command — each
-  `-R/--repo` occurrence, any URL-shaped positional, and a `GH_REPO`
-  environment assignment — must agree on a single repository before it is
-  gated, so a positional URL, a repeated flag, or an inline assignment
-  cannot retarget an approved command at another repository. `GH_REPO` is
-  judged as the *effective* environment the Bash child inherits — ambient
-  hook-process values seeded first, inline assignments applied over them
-  with shell precedence — so a selector exported before the session
-  started is gated too. Any effective `GH_HOST` escalates outright, and
-  the allow classes are judged only as standalone simple commands —
-  inside a compound command an earlier segment (`cd`, `export`, an
-  assignment) could retarget the mutation after validation, so those
-  escalate.
-- **ask** — the adapter cannot confidently classify the call (shell
-  indirection like `bash -c`, wrapper flags, unknown GitHub or oacp
-  mutations, implicit `gh api` writes, unresolvable or conflicting
-  repository selectors). The exact command is escalated for just-in-time
-  review; unenforceable never silently degrades to allowed. The read-only
-  `gh` verbs (`view`, `list`, `status`, `checks`, `diff`, `download`), `gh api`
-  GET requests, and the `gh search` group (a read in every subcommand) pass
-  without escalation. So do `xargs` and `find -exec`/`-execdir` runs whose
-  nested program is a plain read-only utility (`cat`, `grep`, `hash`, `head`,
-  `jq`, `ls`, `pwd`, `rg` without `--pre`, `stat`, `tail`, `test`, `type`,
-  `wc`, `which`), the lookups `command -v NAME` / `command -V NAME` (they run
-  nothing; any other wrapper flag still asks), and the write-free
-  `oacp autonomy finalize` forms (`--validate`, `--dry-run`); every other
-  `oacp autonomy` invocation edits the task's own audit record and is
-  escalated. Inline Python code (`python3 -c`) is admitted through a
-  positive read-only grammar judged on its syntax tree: every free name a
-  listed builtin or a name the code binds, every import a listed module and
-  member, every attribute of a module alias in that module's member set,
-  every other attribute in the read-only attribute set, every open-like
-  call carrying a literal read mode — behind read-only interpreter options,
-  in a static segment (no `$` or backtick outside single quotes anywhere in
-  it) that redirects to no file. Otherwise the ask names the first construct
-  outside the grammar (a module, an attribute, a mode, an option, a shell
-  expansion inside the code, a redirect, …). `node -e`, `perl -e` and
-  `ruby -e` bodies have no read-only grammar and keep the ask.
-  `oacp verify <message> --attach-audit <record>` passes exactly when the
-  record is the active envelope's own admission record — a `.yaml` directly
-  inside the canonical `audit/autonomy_decisions/` directory whose
-  `message_id`, `receiver` and `message_sha256` match the envelope — and the
-  message file named on the command hashes to that `message_sha256`, in a
-  standalone command with no `OACP_HOME=` override and with selectors that
-  match the envelope; it is the canonical writer of the receiver's own
-  verification stamp (the `--attach-audit` grammar of `message_signing.md`,
-  which refuses other message bytes on its own). Any other record, other
-  message bytes, `--quarantine` or an abbreviation keeps the ask.
-  A literal `bash <script>` (or `sh`, `zsh`, `dash`, `ksh`) is trusted by
-  pin when the shell is named bare or by a path in a system bin directory
-  (`/bin`, `/usr/bin`, `/usr/local/bin`, Homebrew's or MacPorts' `bin`)
-  that resolves inside the system trees: a path pinned in the receiver's
-  `envelope.trusted_scripts` passes with any arguments while the file
-  hashes to its pin, under an env prefix limited to the pin's `env` names;
-  any other literal script asks as not registered under `trusted_scripts`,
-  wherever it lives and whatever it does — the adapter never reads an
-  unpinned script's text, so the pin (the human's review of the bytes,
-  recorded in the signed receiver config) is the one review a script
-  version gets, once, at registration. A shell flag, a `-c` body, a
-  variable path, an executable elsewhere that merely shares a shell's
-  name, or a changed pinned file keeps the ask. A
-  parenthesised subshell group (`( gh pr merge 7 )`), inline or in a script,
-  is judged by the words inside it, and so is the command after shell
-  syntax at a segment's head — a keyword (`if true; then gh pr merge 7;
-  fi`, `! gh …`, `{ gh …; }`), a function header (`f() { gh …; }`), a
-  `case WORD in pattern)` opener, a `coproc` — with the syntax and the
-  wrappers dropped in turns until the head is a program (`time ! git
-  commit` drops `time`, then `!`); a program name the shell
-  would produce by brace expansion, a glob, a variable or a command
-  substitution (`{gh,pr,merge,7}`, `$(echo gh) pr …`) asks, while `[`,
-  `[[` and an arithmetic command head a segment without naming a program;
-  a wrapper spelled by its system path (`/usr/bin/env gh …`) is dropped
-  like the bare wrapper, and a wrapper-named executable elsewhere asks.
-  The App-identity token-minting
-  compound — `T=$(<path>/<token-helper> <app>) && GH_TOKEN="$T" gh …`,
-  every earlier segment such a mint and every join `&&` — is judged as the
-  standalone `gh` command it ends in, under the allow classes and repository
-  gate above; a `;`, a `cd`, any other assignment or helper keeps the
-  compound ask.
+- **deny** — a file-tool call whose path is
+  - secret-class (`.env` files, credentials, `.pem` and `.key` files,
+    `~/.ssh`, an agent `config.yaml`) or under a trust root (the receiver's
+    `trust/` pins, the project trust catalog) while the envelope declares
+    `touches_auth_config_or_secrets: false`;
+  - a dependency manifest while the envelope declares
+    `touches_dependencies: false`. A `pyproject.toml` Edit or Write is
+    exempt only when the hook can reconstruct both complete documents and
+    prove that every byte outside the sole `[project] version` string
+    literal is unchanged. Dependency, optional-dependency and build-system
+    changes stay denied, as do mixed edits and ambiguous or unsupported
+    file-tool inputs;
+  - under one of the two **authority** surfaces: the receiver's `state/`
+    directory, which holds the active envelope, or its
+    `audit/autonomy_decisions/` directory, which holds the task's own
+    records. Writing either from inside the session is authority
+    self-modification, whatever the envelope declares. The canonical
+    writers (`oacp autonomy finalize`, `oacp autonomy outcome`,
+    `oacp verify --attach-audit`) are the way to change a record.
+
+  Containment in the authority surfaces and the trust roots is judged on
+  resolved filesystem targets, so a symlink that points into one is denied
+  under any spelling. Secret-class paths and dependency manifests are
+  recognized by the path as written, so a link with a neutral name that
+  points at one is not recognized.
 - **allow** — emitted as *no output*: the envelope can only narrow the
-  harness's own permission surface, never widen or bypass it.
-- Every emitted **ask** or **deny** reason starts with the stable
-  `[oacp-envelope]` source tag. When an active envelope supplies a message id,
-  the reason also includes `[task <message-id>]`; operators can therefore
-  distinguish an envelope decision from the harness's native permission
-  prompt and identify the task that caused it.
-- Every emitted **ask** or **deny** under an active envelope is also
-  appended as one JSON line to
+  harness's own permission surface, never widen or bypass it. Every `Bash`
+  call, and every file-tool call no gate above denies, is allowed this way.
+  The adapter never prompts.
+- Every **deny** reason starts with the stable `[oacp-envelope]` source tag.
+  When an active envelope supplies a message id, the reason also includes
+  `[task <message-id>]`; operators can therefore distinguish an envelope
+  denial from the harness's native permission prompt and identify the task
+  that caused it.
+- Every **deny** under an active envelope is appended as one JSON line to
   `agents/<receiver>/audit/envelope_decisions.jsonl` — `ts`, `message_id`,
-  `session_id`, `tool`, `decision`, `reason` — so a receiver can count the
-  escalations a task cost. The ledger is best-effort instrumentation beside
-  the audit records (never a record itself: sweeps read only `*.yaml`), and
-  a write failure never changes the decision.
-- Compound Bash classification is quote-aware: separators inside quoted
-  arguments remain argument data, backslash-newline continuations stay in the
-  same segment, and top-level or command-substitution segments are still
-  inspected independently so a read-only head cannot conceal a later
-  mutation. If argv parsing degrades, only a small known read-only command set
-  with no shell control, redirection, expansion, or substitution syntax can
-  pass; everything else escalates to **ask**.
-- `oacp send` is never denied; it is the checkpoint notification pipe. The
-  exemption is exactly that wide: read-only oacp subcommands pass, all other
-  oacp mutations are classified.
-- Determinable Bash write targets feed the same distinct-file counter as
-  Edit/Write calls (`/dev/*` excluded), so shell writes cannot bypass
-  `expected_files_touched`.
-- A `pyproject.toml` Edit or Write under `touches_dependencies: false` is
-  exempt from the dependency-manifest denial only when the hook can
-  reconstruct both complete documents and prove that every byte outside the
-  sole `[project] version` string literal is unchanged. The file still counts
-  toward `expected_files_touched`. Dependency, optional-dependency, and
-  build-system changes remain denied, as do mixed edits, ambiguous or
-  unsupported file-tool inputs, and every Bash-side manifest write whose
-  resulting content cannot be proven before execution.
-- Protocol bookkeeping never consumes the file budget. The receiver's own
-  `audit/`, `inbox/`, and `outbox/` directories and the runtime scratchpad
-  (reply/body-file composition) are the enforcement layer's instrumentation
-  surfaces, not task scope: writes there skip the counter entirely.
-  `audit/autonomy_decisions/` is the exception carved out of `audit/` — it
-  is authority, not instrumentation (see below). The
-  exemption is receiver-scoped (a peer agent's directories are task scope),
-  containment is judged on resolved filesystem targets (a symlink planted
-  under an exempt root that points into ordinary task scope stays counted),
-  and it applies only to the counter — the secret-class and
-  dependency-manifest gates still fire on exempt paths, and the receiver's
-  `config.yaml` sits outside the exempt directories. Without this class, a
-  tightly declared task is guaranteed to trip the ceiling at close-out on
-  its own mandatory audit write. A Bash write target spelled `$TMPDIR/…` or
-  `${TMPDIR}/…` is read as a scratchpad write when the harness names the
-  sandboxed temporary directory to the hook (`CLAUDE_TMPDIR`), the call runs
-  sandboxed (no per-call opt-out), the command cannot have changed TMPDIR
-  first, and the path, free of `..` components and with symlinks resolved,
-  stays under a scratchpad root. The command qualifies when it is a single
-  pipeline whose only expansions are live `$TMPDIR`/`${TMPDIR}` references:
-  no command list, grouping or brace syntax, backtick, expanding heredoc
-  body, or other mention of TMPDIR, quoted or escaped spellings included.
-  Every other spelling still escalates.
-- Two receiver surfaces are **authority**: the opposite of exempt, and
-  governed by one boundary rather than two. The receiver's `state/`
-  directory holds the active envelope itself; its
-  `audit/autonomy_decisions/` directory holds the records whose recorded
-  re-authorization can widen that envelope's live file bound. Writing,
-  removing, relocating, or copying anything under either from inside the
-  session is denied as authority self-modification, categorically —
-  filesystem-mutator operands (`rm`, `unlink`, `mv`, `cp`, …) are gated by
-  resolved path regardless of source/destination role, not just write
-  targets, because deleting or relocating a record changes which record
-  governs just as surely as rewriting one. Operands are judged as the
-  utility parses them (GNU target-directory spellings and `--` included),
-  and mutator operands or Bash write targets bearing shell expansion syntax
-  escalate to **ask** — the shell expands patterns after classification, so
-  a literal spelling proves nothing about the effective target. The
-  canonical audit writers reach the record as classified commands, never as
-  file writes: `oacp autonomy finalize` and `oacp autonomy outcome` escalate
-  for review, and `oacp verify --attach-audit` passes only against the
-  envelope's own admission record (above).
-  The boundary is deliberately scoped to the session the envelope binds: it
-  is the *self*-authorization path that must close, and a concurrent
-  session is already outside that envelope's reach.
-- Trust roots (the receiver's `trust/` pins and the project trust catalog)
-  are authority-bearing auth configuration: writes and mutations are denied
-  unless the envelope declares `touches_auth_config_or_secrets`, and even
-  then they count as ordinary task scope. CLI-mediated updates
-  (`oacp trust import`) are classified as commands and escalate for review
-  rather than touching the counter.
+  `session_id`, `tool`, `decision`, `reason`. A call the adapter cannot
+  evaluate at all (a corrupt envelope, an internal error) passes and is
+  recorded there with `decision: unclassified`. Rows written by earlier
+  releases, which read shell commands, also carry `ask` and `unclassified`
+  for those commands. The ledger is best-effort instrumentation beside the
+  audit records (never a record itself: sweeps read only `*.yaml`), and a
+  write failure never changes the decision.
+- The receiver's own `audit/`, `inbox/` and `outbox/` directories (outside
+  `audit/autonomy_decisions/`) and the runtime scratchpad are ordinary
+  write targets: the secret-class and dependency-manifest gates apply to
+  them as to any path, and nothing else does.
 
 ### Completion clear
 
-The documented completion step — `oacp envelope clear` — is validated, not
-blanket-denied. The adapter scans the receiver's `audit/autonomy_decisions/`
-directory and selects the newest record whose **content** identity matches
-the active envelope — `message_id` and `receiver` fields in the record
-itself; filenames are never trusted, and the envelope's message id (pinned
-to a safe-id grammar at compile time) never reaches a filesystem glob:
-
-- `result.final_state: done | error | cancelled` (`done` only with its `completed_at_utc` stamp — a stamp-less `done` is a legacy born-done admission, never a completion) — the lifecycle is over; the clear is
-  allowed and the enforcement window closes from inside the session.
-- `pending` or `paused` (or no matching record at all) — the clear is
-  denied: an open task keeps its envelope, and a checkpoint-paused task
-  re-authorizes via `oacp envelope compile --extend` after human review,
-  never by clearing its own constraints.
-- The validation judges the same effective target the CLI will use: the
-  clear must be a **standalone simple command** (a compound command's
-  earlier segments — `export …;`, `cd …;` — could retarget the clear after
-  validation, so any compound form escalates), flag values use
-  last-occurrence (argparse) semantics, and relative `--oacp-dir` resolves
-  against the call's working directory. A clear that targets a different
-  project, receiver, or OACP home than the active envelope, carries an
-  `OACP_HOME=` override on the command, or trips over an unreadable audit
-  record cannot be validated in-session and escalates to **ask**.
-
-The ordering this creates is deliberate: finish the task, update the audit
-record's `result` block through the canonical writer (`oacp
-autonomy-finalize`; a direct write to the record is denied as authority
-self-modification), then clear. `oacp envelope compile` from inside the
-session stays denied unconditionally — completion sanctions the exit, never
-recompilation.
+The receiver exits the enforcement window itself, in this order: finish the
+task, update the audit record's `result` block through the canonical writer
+(`oacp autonomy finalize`), then run `oacp envelope clear`. The order is the
+receiver's protocol step. The adapter does not read `Bash`, so it neither
+validates the clear against the audit record nor denies an `oacp envelope
+compile` from inside the session. A direct file-tool write to the envelope
+or to the record stays denied as authority self-modification.
 
 ### Envelope drift
 
-A tool call that would exceed `expected_files_touched` is denied with the
-canonical tagged checkpoint opener (`[oacp-envelope] Blocked: autonomy
-threshold exceeded — files_touched expected N, now M`), followed by the
-active task id when available. This forces the Threshold-Exceeded Checkpoint
-protocol above: the deny fires once, the session stops, notifies the sender,
-and awaits re-authorization. A revised profile is recompiled with `oacp
-envelope compile --extend`, which preserves accumulated counters.
-
-A granted re-authorization takes effect without that recompile, which is
-denied from inside the bound session: the adapter reads the governing audit
-record's `threshold_checkpoint.reauthorization.scope` at enforcement time and
-overlays it on the compiled envelope, so the effective ceiling is
-`expected_files_touched` widened to the granted `max_actual_files_touched` —
-never past it, never below it, and never from a scope-less approval, which
-grants nothing durable. The envelope itself stays immutable; only `scope`
-(the policy-capped value) is consulted, never `requested_scope`.
+`expected_files_touched` is a declaration the receiver measures, not a
+ceiling the adapter enforces. The adapter keeps no file counter: a count
+predicted call by call cannot see what a shell command writes, and a count
+of file-tool writes alone is a different, weaker number than the one the
+profile declares. The receiver counts the files the task changed — the diff
+of each branch the task produced — at its checkpoints and when it finalizes
+the audit record, and an overage is handled by the Threshold-Exceeded
+Checkpoint protocol above. A revised profile is recompiled with `oacp
+envelope compile --extend`.
 
 ### Enforcement recording
 
@@ -2159,9 +2089,11 @@ reason. A record still reading a bare `none` after pickup establishes
 only that no compiler stamp was recorded — the compile ran without
 `--audit`, or never ran — never that the runtime is adapterless.
 
-Enforcement boundary: hooks constrain every tool call inside the session,
-including subagent tool calls, and fire before sandbox/permission
-evaluation. They do not constrain the human operator, and a runtime with the
+Enforcement boundary: hooks constrain every file-tool call inside the
+session, including subagent tool calls, and fire before sandbox/permission
+evaluation. A `Bash` call is constrained only by the harness's own
+permission flow and sandbox. Hooks do not constrain the human operator, and
+a runtime with the
 shim stripped from settings is unenforced — provisioning integrity is an ops
 concern, verifiable via the settings entry. Envelope discovery is scoped to
 tool calls whose working directory resolves into the project workspace;
@@ -2297,11 +2229,11 @@ Ordinary tasks retain the four task gates, including lexical hard stops and
 risk policy. Review lifecycle bodies do not undergo lexical scanning: their
 quoted diffs and commands are workflow content. The review workflow owns
 repository/PR identity, declared-head comparison, exact-head validation, and
-head-drift invalidation; the kernel neither parses those fields for a grant
-nor emits a head-comparison annotation. See
+head-drift invalidation. The private review rule also binds the repository
+and PR for counting. It never compares heads. See
 [review continuation](review_loop.md#continuation-grants-auto-continued-rounds).
 
-An accepted review invocation has a concrete `scope_envelope` with
+A grant-based review invocation has a concrete `scope_envelope` with
 `scope_envelope_source: continuation_grant`: numeric bounds come from the
 grant and effect declarations are bounded by it. There is no envelope-free
 admission exception. The accepted generic grant remains attached to the
@@ -2353,7 +2285,10 @@ The canonical fixture set lives in `tests/conformance/autonomy/`.
 ## Closing a sender-superseded, never-admitted review
 
 A receiver may close a paused `review_request` that its sender replaced before
-admission using `oacp autonomy finalize <audit> --final-state superseded
+admission, or a never-admitted `review_addressed` whose
+`continuation_grant.decision` is `missing_approval` and whose admission reasons
+include `continuation_grant_missing_approval`, using
+`oacp autonomy finalize <audit> --final-state superseded
 --superseded-by-message <replacement-message.yaml>`. This is distinct from
 `--superseded-by <evaluation_id>`, whose existing same-message evaluation lineage
 rules are unchanged. The two options are mutually exclusive. The mandatory
@@ -2366,6 +2301,14 @@ The kernel does not interpret workflow prose or introduce a replacement-message
 wire field. This operation grants no authority to the replacement. The audit
 creation time is evaluation time, not the original signed message creation time;
 this path does not enforce relative message timestamps.
+
+For `review_addressed`, the receiver must establish from verified review context
+that the replacement request owns the same repository, PR and next invocation;
+the addressed message is context for that request, not a second invocation.
+A shared conversation alone is insufficient. This also permits closing a
+historical pause after the loop finished using its archived replacement request.
+Neither age nor thread closure alone supplies replacement evidence. Other
+continuation verdicts remain outside this path.
 
 The original must be a schema-v2 live admission pause with no recorded human
 outcome, work start, actual work, evaluated checkpoint, replies or artifacts.
@@ -2392,5 +2335,18 @@ the receiver MUST revalidate the original against its accepted full-file hash,
 complete required replies, and perform no-clobber archival before another intake
 pass. Failed archival leaves the request terminal: retry closeout, never rerun
 admission. A changed original is held for investigation. The replacement
-undergoes normal independent admission. Existing evaluation-supersession records and admitted-task cancellation
-keep their existing contracts.
+undergoes normal independent admission if it has not already been processed;
+historical cleanup never replays its review or rewrites its audit. An original
+already archived is hash-checked in place, not moved or recreated. Existing
+evaluation-supersession records and admitted-task cancellation keep their
+existing contracts.
+
+This is an additive extension of message supersession: no admission reason,
+completion kind or wire field changes. Existing paused records are not swept
+or automatically rewritten. A receiver migrates each eligible record through
+the finalizer after establishing the replacement relationship. Consumers read
+`result.final_state: superseded` as terminal and retain `decision: paused` and
+`completion_kind: admission_paused` as admission history; they must not count
+that history as a still-pending human decision. Older finalizers that only
+support `review_request` must be upgraded before writing or validating these
+`review_addressed` receipts.

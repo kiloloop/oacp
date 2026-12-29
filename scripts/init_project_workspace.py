@@ -156,8 +156,6 @@ def plan_workspace(
 ) -> Dict[str, object]:
     """Describe creation and shared-profile effects without creating even locks."""
     _validate_project_name(project_name)
-    if not project_name:
-        raise ValueError("project name must not be empty")
     for agent in agents:
         _validate_agent_name(agent)
     if artifact_links and repo_dir is None:
@@ -295,7 +293,7 @@ def initialize_workspace(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     from _oacp_env import resolve_oacp_home
-    oacp_root = resolve_oacp_home(explicit=args.oacp_dir)
+    oacp_root = resolve_oacp_home(explicit=args.oacp_dir, missing_ok=True)
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else None
 
     agents_list: Sequence[str] = (

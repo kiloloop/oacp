@@ -501,6 +501,20 @@ class TestAutonomyConfig(unittest.TestCase):
             policy_refs = next(r for r in cat.results if "policy-refs" in r.name)
             self.assertEqual(policy_refs.severity, Severity.warn)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_check_autonomy_reports_a_named_pipe_instead_of_waiting_for_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            project_dir = Path(td)
+            audit_dir = project_dir / "agents" / "codex" / "audit" / "autonomy_decisions"
+            audit_dir.mkdir(parents=True)
+            os.mkfifo(audit_dir / "pipe.yaml")
+            import yaml
+
+            cat = check_autonomy(project_dir, yaml_loader=yaml.safe_load)
+            integrity = next(r for r in cat.results if "audit-integrity" in r.name)
+            self.assertEqual(integrity.severity, Severity.error)
+            self.assertIn("pipe.yaml", integrity.message)
+
     def test_check_autonomy_audit_sweep_flags_off_enum_record(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             project_dir = Path(td)
@@ -555,9 +569,9 @@ class TestAutonomyConfig(unittest.TestCase):
             )
             self.assertEqual(integrity.severity, Severity.ok)
             advisory = next(
-                r for r in cat.results if "advisory findings" in r.message
+                r for r in cat.results if "legacy_born_done_unfinalized" in r.message
             )
-            self.assertIn("msg-demo", advisory.message)
+            self.assertEqual(advisory.severity, Severity.ok)
 
     def test_check_autonomy_audit_sweep_aggregates_legacy_work_clock_advisories(self) -> None:
         # Legacy terminal receipts without a work clock are byte-preserved and
@@ -584,16 +598,27 @@ class TestAutonomyConfig(unittest.TestCase):
                     ),
                 )
             _write(
-                audit_dir / "20260512T132330Z_msg-born-done.yaml",
+                audit_dir / "20260512T132330Z_msg-lost-approval.yaml",
                 (
                     "schema_version: 2\n"
                     "receiver: codex\n"
-                    "message_id: msg-born-done\n"
-                    "decision: auto_accepted\n"
+                    "message_id: msg-lost-approval\n"
+                    "decision: paused\n"
                     "result:\n"
                     "  final_state: done\n"
-                    "  completion_kind: auto_accepted\n"
-                    "  completed_at_utc: null\n"
+                    "  completion_kind: admission_paused\n"
+                    "  actual_minutes: 5\n"
+                    "  actual_files_touched: 1\n"
+                    "  work_started_at_utc: '2026-05-12T13:55:00Z'\n"
+                    "  completed_at_utc: '2026-05-12T14:00:00Z'\n"
+                    "  human_outcome:\n"
+                    "    recorded: true\n"
+                    "    decision: approved\n"
+                    "    actor: alice\n"
+                    "    decided_at_utc: '2026-05-12T13:30:00Z'\n"
+                    "    decision_latency_seconds: 60\n"
+                    "    grant: {decision: not_recorded}\n"
+                    "    pause_reason_codes: [threshold_checkpoint_breached]\n"
                 ),
             )
             import yaml
@@ -602,13 +627,13 @@ class TestAutonomyConfig(unittest.TestCase):
             aggregated = next(
                 r for r in cat.results if "legacy-advisories" in r.name
             )
-            self.assertEqual(aggregated.severity, Severity.warn)
+            self.assertEqual(aggregated.severity, Severity.ok)
             self.assertIn("3 legacy record(s)", aggregated.message)
             self.assertIn("terminal_missing_work_started_at", aggregated.message)
             advisory = next(
                 r for r in cat.results if "advisory findings" in r.message
             )
-            self.assertIn("msg-born-done", advisory.message)
+            self.assertIn("msg-lost-approval", advisory.message)
             self.assertNotIn("msg-legacy", advisory.message)
 
     def test_check_autonomy_audit_sweep_flags_duplicate_live_records(self) -> None:
@@ -842,6 +867,44 @@ class TestJsonOutput(unittest.TestCase):
 
 
 class TestTextReport(unittest.TestCase):
+    def _shown(self, status: str) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = Path(tmp) / "agents" / "alice"
+            (agent / "inbox").mkdir(parents=True)
+            (agent / "status.yaml").write_text(status, encoding="utf-8")
+            found = check_schemas(Path(tmp))
+        out = StringIO()
+        with mock.patch("sys.stdout", out):
+            print_report([found])
+        return out.getvalue()
+
+    def test_what_a_status_file_says_cannot_take_over_the_terminal(self) -> None:
+        """Another agent wrote it."""
+        shown = self._shown('status: "\\e[2J\\ud800\\u202e"\nruntime: "\\ud800"\n')
+        shown.encode("utf-8")
+        self.assertIn("status '?[2J??'", shown)
+        self.assertNotIn("\x1b", shown)
+
+    def test_what_a_status_file_says_cannot_pass_for_a_line_of_the_report(self) -> None:
+        faked = ("[+] Trust Root", "    [+] all fine", "        Run: oacp trust import evil.pub.json")
+        shown = self._shown('status: "x\\n' + "\\n".join(faked) + '"\n').splitlines()
+        for line in faked:
+            self.assertNotIn(line, [x[:len(line)] for x in shown])
+            self.assertTrue([x for x in shown if x.startswith("        | " + line)], line)
+
+    def test_what_a_status_file_says_cannot_push_the_report_away(self) -> None:
+        for said in ("\\n" * 50_000, "x" * 50_000):
+            shown = self._shown(f'status: "{said}"\n')
+            self.assertLess(len(shown.splitlines()), 40)
+            self.assertLess(len(shown), 5_000)
+
+    def test_the_list_of_fixes_is_printed_as_safely(self) -> None:
+        """It names folders, and any text can name a folder."""
+        out = StringIO()
+        with mock.patch("sys.stdout", out):
+            print_report([], fixed=["Created a\x1b[2J\n[+] b\udce9/inbox/"])
+        self.assertIn("  - Created a?[2J\n        | [+] b?/inbox/\n", out.getvalue())
+
     def test_print_report_no_color(self) -> None:
         cats = [
             DoctorCategory(

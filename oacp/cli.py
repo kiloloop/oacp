@@ -7,10 +7,11 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 from importlib import resources
+import os
 from pathlib import Path
 import runpy
 import sys
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from oacp import __version__
 
@@ -139,7 +140,20 @@ def _script_path(script_name: str):
     return resources.as_file(resource)
 
 
+def _use_utf8(*streams: Any) -> None:
+    """Make each stream carry UTF-8, as the message files do.
+
+    On Windows a pipe carries the system's code page otherwise: a body read from
+    one is stored and signed garbled, and the agent reads the output garbled.
+    """
+    for stream in streams:
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+
+
 def _run_script(script_name: str, argv: Sequence[str]) -> int:
+    if os.name == "nt":
+        _use_utf8(sys.stdin, sys.stdout, sys.stderr)
     with _script_path(script_name) as script_path:
         script_dir = str(Path(script_path).resolve().parent)
         old_argv = sys.argv[:]
@@ -157,6 +171,13 @@ def _run_script(script_name: str, argv: Sequence[str]) -> int:
                 if isinstance(code, int):
                     return code
                 return 1
+            except ValueError as exc:
+                from _oacp_env import OacpHomeError
+
+                if not isinstance(exc, OacpHomeError):
+                    raise
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
             return 0
         finally:
             sys.argv = old_argv

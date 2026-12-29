@@ -174,7 +174,7 @@ oacp trust import /path/to/<kid>.pub.json --project my-project --catalog-only
 oacp trust list --project my-project
 oacp doctor --project my-project      # catalog-vs-pins drift check
 
-# revoke a pin (per receiver, or fleet-wide in one transaction)
+# revoke a pin (per receiver, or fleet-wide)
 oacp trust revoke <kid> --project my-project --agent claude
 oacp trust revoke <kid> --project my-project --all-receivers
 ```
@@ -289,7 +289,7 @@ can never authenticate a message.
   verifies them. Unlike messages (append-once, immutable), policy files
   are long-lived and edited: signing strips any existing trailer and signs
   the current content — run it again after every policy edit.
-- **Pin a script** the runtime adapter may run under an envelope:
+- **Pin a script** in the receiver config:
 
   ```bash
   oacp trust pin-script <path> --project <name> --agent <receiver> [--env NAME] [--all-projects]
@@ -304,8 +304,8 @@ can never authenticate a message.
   target). A signed or enrolled config is never written while the
   receiver's key is unavailable; an unsigned bootstrap config is written
   unsigned. The pin is the human's review of those bytes: run it once per
-  script version, and again after every edit to a pinned file, or the
-  adapter asks `does not match its pinned sha256` until it is refreshed.
+  script version, and again after every edit to a pinned file. No runtime
+  adapter consults a pin; it is the recorded review of the script's bytes.
   `oacp doctor --project <name>` reports a malformed block, a missing file
   or a stale digest.
 - **Enrollment (downgrade resistance)**: the first successful
@@ -317,15 +317,28 @@ can never authenticate a message.
   tampering, not a path back to bootstrap. Enrollment is recorded only
   after every target round-trip verifies, so a partial signing failure
   never strands an unsigned file behind downgrade resistance.
+- **An enrolled file stays at its own place**: when a symlink on the way
+  to an enrolled policy file (the file itself, or a folder from the
+  project down) leads to a file elsewhere, the policy is `invalid`,
+  signed or not. Links that lead to the file are fine: a repo's `.oacp`
+  or a linked `$OACP_HOME`. A target that was never enrolled may still
+  be a link. After a project is renamed, its policy loads under the new
+  name only, once signed there: a link left at the old name is refused,
+  because that name stays enrolled. `sign-policy` and `pin-script` do not
+  sign a file whose folder is such a link; a link in place of the file
+  itself is replaced by the signed file.
 - **Writers re-sign or refuse**: trust mutations that re-emit
   `allowed_signers.yaml` (`oacp trust import` / `revoke`) atomically
-  re-sign an enrolled trust root with the receiver's own key. If the
+  re-sign a signed or enrolled trust root with the receiver's own key. If the
   signing key is unavailable, the mutation is refused before anything is
   written — a writer never strips an enrolled file's signature as a side
-  effect, and a fleet-wide revoke either fully lands signed or leaves
-  zero pins changed.
-- **Writers lock, then commit only what verifies**: `sign-policy` and
-  `pin-script` hold a policy file's sibling lock (`<name>.lock`) from
+  effect. A fleet-wide revoke signs and verifies every new file before it
+  writes the first, so a file that cannot be signed leaves zero pins
+  changed. The writes themselves are one per receiver: if one fails, the
+  error names who was reached and who was not, and running it again
+  finishes the job.
+- **Writers lock, then commit only what verifies**: `sign-policy`,
+  `pin-script`, `import` and `revoke` hold a policy file's sibling lock (`<name>.lock`) from
   their read to their atomic replace, so overlapping runs serialize
   instead of the later one discarding the earlier, and a signed
   candidate is verified against the keystore before it replaces the
@@ -356,7 +369,15 @@ can never authenticate a message.
   unreadable one: no pins load, and under `enforce` every inbound message
   consequently rejects. Both failures are distinguishable in the record
   from a policy that is merely *absent* (absent config is a usage error
-  with no record; absent pins simply mean no pins).
+  with no record; absent pins simply mean no pins). To the inbox lister and
+  the watcher an absent `config.yaml` means `verify_mode: off` only while
+  its target is not enrolled. Once it is, they hold every message until the
+  file is back, as they do for a tampered one.
+- **An enrollment registry that cannot be read is not an absent one**: when
+  `$OACP_HOME/keys/policy_enrollment.json` or its folder denies access, is a
+  link that leads nowhere, or is not a regular file, no policy file loads,
+  signed or not, and a missing `config.yaml` counts as enrolled. Without a
+  `keys/` folder nothing was ever enrolled.
 - **Bootstrap**: a fresh workspace's policy files are unsigned and load
   normally with `policy_auth.status: unsigned` recorded — signing requires
   a key, so the order is `oacp init` → `oacp trust keygen --agent <receiver>` →

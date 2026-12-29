@@ -5,10 +5,16 @@
 from __future__ import annotations
 
 import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from oacp import __version__
+from oacp import __version__, _checkout_version
 from oacp import cli
 
 
@@ -222,6 +228,82 @@ class TestOacpCli(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(cli.sys.path, original_sys_path)
+
+
+class StreamTests(unittest.TestCase):
+    def test_a_pipe_in_the_code_page_of_windows_carries_utf8(self) -> None:
+        sent, printed = io.BytesIO("Café ✓\n".encode()), io.BytesIO()
+        stdin = io.TextIOWrapper(sent, encoding="cp1252")
+        stdout = io.TextIOWrapper(printed, encoding="cp1252")
+        cli._use_utf8(stdin, stdout, None)
+        stdout.write(stdin.read())
+        stdout.flush()
+        self.assertEqual("Café ✓\n", printed.getvalue().decode().replace("\r\n", "\n"))
+        stderr = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="backslashreplace")
+        cli._use_utf8(stderr)
+        self.assertEqual("backslashreplace", stderr.errors)
+
+
+class TestMissingHome(unittest.TestCase):
+    def test_commands_stop_and_create_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace = root / "gone" / "projects" / "demo" / "workspace.json"
+            (root / "repo").mkdir()
+            (root / "repo" / ".oacp").symlink_to(workspace)
+            env = {**os.environ, "HOME": str(root / "user")}
+            env.pop("OACP_HOME", None)
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+
+            def run(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-m", "oacp.cli", *args],
+                    cwd=root / "repo", env=env, capture_output=True, text=True,
+                )
+
+            for args in (
+                ["send", "demo", "--from", "a", "--to", "b", "--type", "notification",
+                 "--subject", "s", "--body", "x"],
+                ["agent", "add", "demo", "a"],
+                ["agent", "init", "a", "--runtime", "codex"],
+                ["trust", "keygen", "--agent", "a"],
+                ["inbox", "demo", "--all"],
+            ):
+                with self.subTest(command=args[0]):
+                    result = run(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("which is not there", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+            # The watcher and doctor report it as before, and init creates it.
+            event = json.loads(
+                run("watch", "--project", "demo", "--agent", "a", "--json").stdout
+            )
+            self.assertEqual(event["event"], "error")
+            self.assertIn("categories", run("doctor", "--json").stdout)
+            # Tools that doctor starts may write in $HOME; OACP may not.
+            self.assertFalse((root / "gone").exists())
+            self.assertFalse((root / "user" / "oacp").exists())
+            self.assertEqual(run("init", "demo").returncode, 0)
+            self.assertTrue(workspace.is_file())
+
+
+class TestVersion(unittest.TestCase):
+    def test_checkout_reports_its_own_version(self) -> None:
+        pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        self.assertIn(f'version = "{__version__}"', pyproject.read_text(encoding="utf-8"))
+
+    def test_other_projects_and_odd_files_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "pyproject.toml")
+            self.assertIsNone(_checkout_version(path))
+            for text, version in (
+                ('[project]\nname = "other"\nversion = "9"\n', None),
+                ('[project]\nname = "oacp-cli"\n[tool.x]\nversion = "9"\n', None),
+                ('[tool.x]\nversion = "9"\n[project]\nname = "oacp-cli"\nversion = "1.2"\n', "1.2"),
+            ):
+                with self.subTest(text=text):
+                    path.write_text(text, encoding="utf-8")
+                    self.assertEqual(_checkout_version(path), version)
 
 
 if __name__ == "__main__":

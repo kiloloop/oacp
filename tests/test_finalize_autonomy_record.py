@@ -24,6 +24,7 @@ from finalize_autonomy_record import (  # noqa: E402
     _checkpoint_resolved,
     _effective_clear,
     _governing_checkpoint_answer,
+    _live_siblings,
     _predecessor_evaluation_id,
     apply_checkpoint,
     finalize_audit_record,
@@ -887,6 +888,92 @@ def test_finalize_done_refuses_live_duplicate_sibling(tmp_path: Path) -> None:
             final_state="done",
             actuals={"actual_minutes": 5, "actual_files_touched": 1},
         )
+
+
+@pytest.mark.parametrize(
+    "mine, other, same",
+    [
+        ("yes", "true", True),
+        ("'True'", "true", True),
+        ("true", "'True'", True),
+        ("'123'", "0x7b", True),
+        ("123", "1_23", True),
+        ("'1.5'", "1.50", True),
+        ("2026-01-02", "'2026-01-02'", True),
+        ("msg-1", '"msg-1"', True),
+        ("msg-1", "msg-12", False),
+        ("'123'", "124", False),
+        ("'False'", "true", False),
+    ],
+)
+def test_the_finalizer_and_the_sweep_agree_on_a_duplicate(
+    tmp_path: Path, mine: str, other: str, same: bool
+) -> None:
+    """An ID that is not text has several spellings in YAML."""
+    def write(name: str, message_id: str, **fields: Any) -> Path:
+        record = dict(_record(), **fields)
+        record.pop("message_id")
+        path = _write(tmp_path, record, name)
+        path.write_text(f"message_id: {message_id}\n" + path.read_text(encoding="utf-8"),
+                        encoding="utf-8")
+        return path
+
+    path = write("a.yaml", mine)
+    write("b.yaml", other)
+    write("c.yaml", other, receiver="somebody-else")
+    write("d.yaml", other, result=dict(_record()["result"], final_state="superseded"))
+    record = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert _live_siblings(path, record) == (["b.yaml"] if same else [])
+    groups = sweep_audit_dir(tmp_path)["duplicate_groups"]
+    assert (["a.yaml", "b.yaml"] in [group["files"] for group in groups]) is same
+
+
+def test_finalize_done_refuses_a_sibling_it_cannot_read(tmp_path: Path) -> None:
+    record = _record(human_outcome=_human_outcome())
+    path = _write(tmp_path, record, "20260801T010000Z_a.yaml")
+    sibling = tmp_path / f"20260801T020000Z_{record['message_id']}.yaml"
+    sibling.write_text("decision: paused\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot read the audit record .*20260801T020000Z_"):
+        finalize_audit_record(
+            path,
+            record,
+            final_state="done",
+            actuals={"actual_minutes": 5, "actual_files_touched": 1},
+        )
+
+
+@pytest.mark.parametrize("damage", [
+    {"receiver": None}, {"receiver": ""}, {"receiver": 7}, {"decision": None}, "receiver", "decision",
+    "cut",
+])
+def test_cli_leaves_both_records_when_a_sibling_is_damaged(tmp_path: Path, damage: Any) -> None:
+    message_id = "msg-20260801010000-alice-0001_"
+    record = _record(human_outcome=_human_outcome(), message_id=message_id)
+    path = _write(tmp_path, record, "20260801T010000Z_a.yaml")
+    other = _record(message_id=message_id)
+    if damage == "cut":
+        other = {
+            "decision": "paused", "receiver": record["receiver"], "message_id": message_id[:-1]
+        }
+    elif isinstance(damage, str):
+        del other[damage]
+    else:
+        other.update(damage)
+    sibling = _write(tmp_path, other, "20260801T020000Z_msg-20260801010000-alice-0001.yaml")
+    before = path.read_bytes(), sibling.read_bytes()
+    command = [
+        str(path), "--final-state", "done", "--actual-minutes", "20",
+        "--actual-files-touched", "3", "--started-at", "2026-08-01T01:40:00Z",
+        "--completed-at", "2026-08-01T02:00:00Z",
+    ]
+    assert main(command) == 2
+    assert (path.read_bytes(), sibling.read_bytes()) == before
+    for independent in ({"receiver": "codex"}, {"message_id": message_id + "2"}):
+        path.write_bytes(before[0])
+        whole = dict(_record(message_id=message_id), **independent)
+        _write(tmp_path, whole, sibling.name if "receiver" in independent else "b.yaml")
+        assert main(command) == 0
+        sibling.unlink(missing_ok=True)
 
 
 def _write_successor(

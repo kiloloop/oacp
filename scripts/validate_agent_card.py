@@ -249,12 +249,19 @@ def _unquote(value: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _as_whole_number(value: Any) -> int:
+    """int() that refuses what it would round or take for 0 or 1."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(f"not a whole number: {value!r}")
+    return int(value)
+
+
 def validate_agent_card(data: Dict[str, Any]) -> List[str]:
     """Validate an agent card YAML dict. Returns list of error strings."""
     errors: List[str] = []
 
     # Check for unknown top-level fields
-    unknown = sorted(set(data.keys()) - ALLOWED_FIELDS)
+    unknown = sorted(str(key) for key in set(data.keys()) - ALLOWED_FIELDS)
     if unknown:
         errors.append(f"unknown field(s): {', '.join(unknown)}")
 
@@ -301,7 +308,9 @@ def validate_agent_card(data: Dict[str, Any]) -> List[str]:
                     if sv is None or (isinstance(sv, str) and not sv.strip()):
                         errors.append(f"skills[{idx}]: missing or empty required field: {sf}")
                 # Unknown skill fields
-                unknown_sf = sorted(set(skill.keys()) - SKILL_ALLOWED_FIELDS)
+                unknown_sf = sorted(
+                    str(key) for key in set(skill.keys()) - SKILL_ALLOWED_FIELDS
+                )
                 if unknown_sf:
                     errors.append(f"skills[{idx}]: unknown field(s): {', '.join(unknown_sf)}")
                 # Unique skill id
@@ -356,7 +365,7 @@ def validate_agent_card(data: Dict[str, Any]) -> List[str]:
             mct = avail.get("max_concurrent_tasks")
             if mct is not None:
                 try:
-                    mct_val = int(mct)
+                    mct_val = _as_whole_number(mct)
                     if mct_val <= 0:
                         errors.append("availability.max_concurrent_tasks must be a positive integer")
                 except (ValueError, TypeError):
@@ -409,7 +418,7 @@ def validate_agent_card(data: Dict[str, Any]) -> List[str]:
             rd = qt.get("reset_day")
             if rd is not None:
                 try:
-                    rd_val = int(rd)
+                    rd_val = _as_whole_number(rd)
                     if rd_val < 1 or rd_val > 28:
                         errors.append("quota.reset_day must be an integer between 1 and 28")
                 except (ValueError, TypeError):
@@ -417,10 +426,12 @@ def validate_agent_card(data: Dict[str, Any]) -> List[str]:
             wt = qt.get("warn_threshold")
             if wt is not None:
                 try:
+                    if isinstance(wt, bool):
+                        raise ValueError(f"not a number: {wt!r}")
                     wt_val = float(wt)
-                    if wt_val < 0.0 or wt_val > 1.0:
+                    if not 0.0 <= wt_val <= 1.0:  # so that NaN is refused too
                         errors.append("quota.warn_threshold must be a float between 0.0 and 1.0")
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     errors.append("quota.warn_threshold must be a float")
 
     return errors
