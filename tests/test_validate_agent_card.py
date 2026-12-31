@@ -6,12 +6,16 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from validate_agent_card import validate_agent_card  # noqa: E402
+from validate_agent_card import (  # noqa: E402
+    validate_agent_card,
+    validate_agent_card_file,
+)
 
 
 def _base_card(**overrides):
@@ -86,33 +90,13 @@ class TestValidCard(unittest.TestCase):
 
 
 class TestRequiredFields(unittest.TestCase):
-    def test_missing_version(self):
-        card = _base_card()
-        del card["version"]
-        errors = validate_agent_card(card)
-        self.assertTrue(any("version" in e for e in errors))
-
-    def test_missing_name(self):
-        card = _base_card()
-        del card["name"]
-        errors = validate_agent_card(card)
-        self.assertTrue(any("name" in e for e in errors))
-
-    def test_missing_runtime(self):
-        card = _base_card()
-        del card["runtime"]
-        errors = validate_agent_card(card)
-        self.assertTrue(any("runtime" in e for e in errors))
-
-    def test_missing_description(self):
-        card = _base_card()
-        del card["description"]
-        errors = validate_agent_card(card)
-        self.assertTrue(any("description" in e for e in errors))
-
-    def test_empty_name(self):
-        errors = validate_agent_card(_base_card(name=""))
-        self.assertTrue(any("name" in e for e in errors))
+    def test_each_required_field_is_checked(self):
+        for field in ("version", "name", "runtime", "description"):
+            with self.subTest(field=field):
+                card = _base_card()
+                del card[field]
+                errors = validate_agent_card(card)
+                self.assertTrue(any(field in e for e in errors), errors)
 
 
 class TestVersion(unittest.TestCase):
@@ -128,21 +112,15 @@ class TestVersion(unittest.TestCase):
 
 class TestName(unittest.TestCase):
     def test_valid_names(self):
-        for n in ("claude", "codex", "gemini-3", "iris.v2", "agent_1"):
+        for n in ("claude", "codex", "gemini-3", "sample.v2", "agent_1"):
             errors = validate_agent_card(_base_card(name=n))
             self.assertEqual(errors, [], f"name {n} should be valid")
 
-    def test_invalid_name_spaces(self):
-        errors = validate_agent_card(_base_card(name="my agent"))
-        self.assertTrue(any("name" in e for e in errors))
-
-    def test_invalid_name_slash(self):
-        errors = validate_agent_card(_base_card(name="path/traversal"))
-        self.assertTrue(any("name" in e for e in errors))
-
-    def test_invalid_name_leading_underscore(self):
-        errors = validate_agent_card(_base_card(name="_bot"))
-        self.assertTrue(any("name" in e for e in errors))
+    def test_invalid_names(self):
+        for name in ("", "my agent", "path/traversal", "_bot"):
+            with self.subTest(name=name):
+                errors = validate_agent_card(_base_card(name=name))
+                self.assertTrue(any("name" in e for e in errors), errors)
 
 
 class TestRuntime(unittest.TestCase):
@@ -164,26 +142,19 @@ class TestSkills(unittest.TestCase):
         errors = validate_agent_card(card)
         self.assertEqual(errors, [])
 
-    def test_skill_missing_id(self):
-        card = _base_card(
-            skills=[{"name": "Review", "description": "Reviews code"}]
-        )
-        errors = validate_agent_card(card)
-        self.assertTrue(any("skills[0]" in e and "id" in e for e in errors))
-
-    def test_skill_missing_name(self):
-        card = _base_card(
-            skills=[{"id": "review", "description": "Reviews code"}]
-        )
-        errors = validate_agent_card(card)
-        self.assertTrue(any("skills[0]" in e and "name" in e for e in errors))
-
-    def test_skill_missing_description(self):
-        card = _base_card(
-            skills=[{"id": "review", "name": "Review"}]
-        )
-        errors = validate_agent_card(card)
-        self.assertTrue(any("skills[0]" in e and "description" in e for e in errors))
+    def test_missing_skill_fields(self):
+        for field in ("id", "name", "description"):
+            with self.subTest(field=field):
+                skill = {
+                    "id": "review",
+                    "name": "Review",
+                    "description": "Reviews code",
+                }
+                del skill[field]
+                errors = validate_agent_card(_base_card(skills=[skill]))
+                self.assertTrue(
+                    any("skills[0]" in e and field in e for e in errors), errors
+                )
 
     def test_skill_unknown_field(self):
         card = _base_card(
@@ -267,23 +238,6 @@ class TestProtocol(unittest.TestCase):
         self.assertTrue(any("supported_message_types" in e for e in errors))
 
 
-class TestAvailability(unittest.TestCase):
-    def test_valid_concurrent_tasks(self):
-        card = _base_card(availability={"max_concurrent_tasks": 3})
-        errors = validate_agent_card(card)
-        self.assertEqual(errors, [])
-
-    def test_zero_concurrent_tasks(self):
-        card = _base_card(availability={"max_concurrent_tasks": 0})
-        errors = validate_agent_card(card)
-        self.assertTrue(any("max_concurrent_tasks" in e for e in errors))
-
-    def test_negative_concurrent_tasks(self):
-        card = _base_card(availability={"max_concurrent_tasks": -1})
-        errors = validate_agent_card(card)
-        self.assertTrue(any("max_concurrent_tasks" in e for e in errors))
-
-
 class TestPermissions(unittest.TestCase):
     def test_valid_permissions(self):
         card = _base_card(
@@ -328,46 +282,24 @@ class TestUnknownFields(unittest.TestCase):
 
 
 class TestFileValidation(unittest.TestCase):
-    """Test validate_agent_card_file for file-based and directory discovery."""
-
-    def test_valid_card_file(self):
-        import tempfile
-        from validate_agent_card import validate_agent_card_file  # noqa: E402
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            f.write(
-                'version: "0.2.0"\n'
-                "name: test-agent\n"
-                "runtime: claude\n"
-                'description: "Test agent"\n'
-            )
-            f.flush()
-            errors = validate_agent_card_file(Path(f.name))
-            self.assertEqual(errors, [])
-            Path(f.name).unlink()
+    def test_card_files_with_and_without_inline_comments(self):
+        # Realistic agent cards with synthetic data.
+        for text in (
+            'version: "0.2.0"\nname: test-agent\n'
+            'runtime: claude\ndescription: "Test agent"\n',
+            'version: "0.2.0"  # card version\n'
+            "name: claude  # primary agent\n"
+            "runtime: claude  # runtime type\n"
+            'description: "Primary implementer"  # role\n',
+        ):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                card = Path(tmp) / "agent_card.yaml"
+                card.write_text(text, encoding="utf-8")
+                self.assertEqual(validate_agent_card_file(card), [])
 
     def test_nonexistent_file(self):
-        from validate_agent_card import validate_agent_card_file  # noqa: E402
-
         errors = validate_agent_card_file(Path("/nonexistent/agent_card.yaml"))
         self.assertTrue(any("does not exist" in e for e in errors))
-
-    def test_card_with_inline_comments(self):
-        """Ensure inline comments are stripped by the fallback parser."""
-        import tempfile
-        from validate_agent_card import validate_agent_card_file  # noqa: E402
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            f.write(
-                'version: "0.2.0"  # card version\n'
-                "name: claude  # primary agent\n"
-                "runtime: claude  # runtime type\n"
-                'description: "Primary implementer"  # role\n'
-            )
-            f.flush()
-            errors = validate_agent_card_file(Path(f.name))
-            self.assertEqual(errors, [])
-            Path(f.name).unlink()
 
 
 class TestRoutingRules(unittest.TestCase):
@@ -414,46 +346,27 @@ class TestQuota(unittest.TestCase):
         errors = validate_agent_card(card)
         self.assertTrue(any("quota" in e and "mapping" in e for e in errors))
 
-    def test_reset_day_too_low(self):
-        card = _base_card(quota={"reset_day": 0})
-        errors = validate_agent_card(card)
-        self.assertTrue(any("reset_day" in e for e in errors))
 
-    def test_reset_day_too_high(self):
-        card = _base_card(quota={"reset_day": 29})
-        errors = validate_agent_card(card)
-        self.assertTrue(any("reset_day" in e for e in errors))
-
-    def test_warn_threshold_too_low(self):
-        card = _base_card(quota={"warn_threshold": -0.1})
-        errors = validate_agent_card(card)
-        self.assertTrue(any("warn_threshold" in e for e in errors))
-
-    def test_warn_threshold_too_high(self):
-        card = _base_card(quota={"warn_threshold": 1.5})
-        errors = validate_agent_card(card)
-        self.assertTrue(any("warn_threshold" in e for e in errors))
-
-    def test_reset_day_not_int(self):
-        card = _base_card(quota={"reset_day": "first"})
-        errors = validate_agent_card(card)
-        self.assertTrue(any("reset_day" in e for e in errors))
-
-    def test_warn_threshold_not_float(self):
-        card = _base_card(quota={"warn_threshold": "high"})
-        errors = validate_agent_card(card)
-        self.assertTrue(any("warn_threshold" in e for e in errors))
-
+class TestNumericLimits(unittest.TestCase):
     def test_whole_numbers_and_limits(self):
         for block, key, value, valid in (
+            ("availability", "max_concurrent_tasks", 0, False),
+            ("availability", "max_concurrent_tasks", -1, False),
+            ("availability", "max_concurrent_tasks", 3, True),
             ("availability", "max_concurrent_tasks", 1.5, False),
             ("availability", "max_concurrent_tasks", float("inf"), False),
             ("availability", "max_concurrent_tasks", float("nan"), False),
             ("availability", "max_concurrent_tasks", True, False),
             ("availability", "max_concurrent_tasks", 2.0, True),
             ("availability", "max_concurrent_tasks", "3", True),
+            ("quota", "reset_day", 0, False),
+            ("quota", "reset_day", 29, False),
+            ("quota", "reset_day", "first", False),
             ("quota", "reset_day", 2.7, False),
             ("quota", "reset_day", 28, True),
+            ("quota", "warn_threshold", -0.1, False),
+            ("quota", "warn_threshold", 1.5, False),
+            ("quota", "warn_threshold", "high", False),
             ("quota", "warn_threshold", float("nan"), False),
             ("quota", "warn_threshold", "nan", False),
             ("quota", "warn_threshold", True, False),
@@ -461,9 +374,13 @@ class TestQuota(unittest.TestCase):
             ("quota", "warn_threshold", 1, True),
             ("quota", "warn_threshold", 0, True),
         ):
-            with self.subTest(key=key, value=str(value)[:10]):
+            with self.subTest(key=key, value=repr(value)[:10]):
                 errors = validate_agent_card(_base_card(**{block: {key: value}}))
-                self.assertEqual([key in error for error in errors], [] if valid else [True])
+                if valid:
+                    self.assertEqual(errors, [])
+                else:
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn(key, errors[0])
 
 
 class TestKeysThatAreNotText(unittest.TestCase):

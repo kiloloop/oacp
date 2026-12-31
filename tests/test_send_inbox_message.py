@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -16,6 +17,8 @@ import unittest
 from pathlib import Path
 from typing import Optional
 from unittest import mock
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -31,6 +34,7 @@ from send_inbox_message import (  # noqa: E402
     generate_timestamp,
     infer_current_runtime,
     infer_sender,
+    parse_duration_to_expires,
     render_yaml,
     resolve_body,
     send_message,
@@ -39,9 +43,14 @@ from send_inbox_message import (  # noqa: E402
     main,
 )
 
-from validate_message import CONVERSATION_ID_RE, validate_message_dict  # noqa: E402
+from validate_message import (  # noqa: E402
+    CONVERSATION_ID_RE,
+    _parse_simple_yaml,
+    validate_message_dict,
+)
 
 
+# Realistic card format with synthetic agent identities.
 def _write_agent_card(
     root: Path,
     project: str,
@@ -326,7 +335,6 @@ class TestRenderYaml(unittest.TestCase):
         )
         yaml_str = render_yaml(msg)
         # Parse back using validate_message's parser
-        from validate_message import _parse_simple_yaml
         parsed = _parse_simple_yaml(yaml_str)
         errors = validate_message_dict(parsed)
         self.assertEqual(errors, [], f"Validation errors: {errors}")
@@ -350,20 +358,16 @@ class TestRenderYaml(unittest.TestCase):
         self.assertIn("subject:", yaml_str)
         self.assertNotIn("subject: |", yaml_str)
         # Roundtrip should still parse
-        from validate_message import _parse_simple_yaml
         parsed = _parse_simple_yaml(yaml_str)
         self.assertIn("Line1", parsed["subject"])
 
     def test_yaml_reserved_words_quoted(self):
-        """P2 fix: YAML reserved bare words should be quoted."""
-        msg = self._make_msg(subject="true")
-        yaml_str = render_yaml(msg)
-        self.assertIn('subject: "true"', yaml_str)
-
-    def test_yaml_null_quoted(self):
-        msg = self._make_msg(subject="null")
-        yaml_str = render_yaml(msg)
-        self.assertIn('subject: "null"', yaml_str)
+        for subject in ("true", "null"):
+            with self.subTest(subject=subject):
+                self.assertIn(
+                    f'subject: "{subject}"',
+                    render_yaml(self._make_msg(subject=subject)),
+                )
 
 
 #: Text people and agents really quote, and text built to add fields. YAML 1.1
@@ -393,7 +397,6 @@ class TestTextStaysText(unittest.TestCase):
     """A message says what its sender wrote, to every reader of the file."""
 
     def _readings(self, raw: str):
-        import yaml
         from validate_message import _load_message
 
         yield "safe_load", yaml.safe_load(raw)
@@ -678,63 +681,42 @@ class TestWriteMessageFiles(unittest.TestCase):
             self.assertIn("issue24", inbox_path.name)
 
     def test_writes_via_non_yaml_temp_files(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            project_dir = Path(tmpdir)
-            yaml_content = "id: test\nbody: complete\n"
-            test_case = self
-            original_write_bytes = Path.write_bytes
-            write_paths = []
+        yaml_content = "id: test\nbody: complete\n"
+        original_write_bytes = Path.write_bytes
 
-            def spy_write_bytes(path, content, *args, **kwargs):
-                if content == yaml_content.encode("utf-8"):
-                    write_paths.append(path)
-                    test_case.assertNotEqual(path.suffix, ".yaml")
-                    test_case.assertIn(".tmp-", path.name)
-                return original_write_bytes(path, content, *args, **kwargs)
+        def spy_write_bytes(path, content):
+            if content == yaml_content.encode("utf-8"):
+                write_paths.append(path)
+                self.assertNotEqual(path.suffix, ".yaml")
+                self.assertIn(".tmp-", path.name)
+            return original_write_bytes(path, content)
 
-            with mock.patch.object(Path, "write_bytes", spy_write_bytes):
-                inbox_path, outbox_path = write_message_files(
-                    project_dir=project_dir,
-                    sender="claude",
-                    recipient="codex",
-                    msg_type="task_request",
-                    yaml_content=yaml_content,
-                )
-
-            self.assertEqual(len(write_paths), 2)
-            self.assertTrue(inbox_path.is_file())
-            self.assertTrue(outbox_path.is_file())
-            self.assertFalse(list(project_dir.rglob("*.tmp-*")))
-
-    def test_broadcast_writes_via_non_yaml_temp_files(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            project_dir = Path(tmpdir)
-            yaml_content = "id: test\nbody: complete\n"
-            test_case = self
-            original_write_bytes = Path.write_bytes
-            write_paths = []
-
-            def spy_write_bytes(path, content, *args, **kwargs):
-                if content == yaml_content.encode("utf-8"):
-                    write_paths.append(path)
-                    test_case.assertNotEqual(path.suffix, ".yaml")
-                    test_case.assertIn(".tmp-", path.name)
-                return original_write_bytes(path, content, *args, **kwargs)
-
-            with mock.patch.object(Path, "write_bytes", spy_write_bytes):
-                inbox_paths, outbox_path = write_broadcast_files(
-                    project_dir=project_dir,
-                    sender="claude",
-                    recipients=["codex", "gemini"],
-                    msg_type="notification",
-                    yaml_content=yaml_content,
-                )
-
-            self.assertEqual(len(write_paths), 3)
-            for inbox_path in inbox_paths:
-                self.assertTrue(inbox_path.is_file())
-            self.assertTrue(outbox_path.is_file())
-            self.assertFalse(list(project_dir.rglob("*.tmp-*")))
+        for broadcast in (False, True):
+            with (
+                self.subTest(broadcast=broadcast),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                project = Path(tmp)
+                write_paths = []
+                with mock.patch.object(Path, "write_bytes", spy_write_bytes):
+                    if broadcast:
+                        inboxes, outbox = write_broadcast_files(
+                            project_dir=project,
+                            sender="claude",
+                            recipients=["codex", "gemini"],
+                            msg_type="notification",
+                            yaml_content=yaml_content,
+                        )
+                    else:
+                        inbox, outbox = write_message_files(
+                            project_dir=project, sender="claude", recipient="codex",
+                            msg_type="task_request", yaml_content=yaml_content,
+                        )
+                        inboxes = [inbox]
+                self.assertEqual(len(write_paths), 3 if broadcast else 2)
+                for path in [*inboxes, outbox]:
+                    self.assertTrue(path.is_file(), path)
+                self.assertFalse(list(project.rglob("*.tmp-*")))
 
     def test_atomic_write_cleanup_does_not_mask_replace_error(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -764,6 +746,8 @@ class TestSendMessage(unittest.TestCase):
                 oacp_dir=hub_dir,
             )
             self.assertIn("message_id", report)
+            self.assertEqual(report["to"], "codex")
+            self.assertNotIn("inbox_paths", report)
             self.assertIn("inbox_path", report)
             self.assertIn("outbox_path", report)
             self.assertFalse(report["dry_run"])
@@ -817,34 +801,26 @@ class TestSendMessage(unittest.TestCase):
             project_dir = hub_dir / "projects" / "test-project" / "agents"
             self.assertFalse(project_dir.exists())
 
-    def test_validation_error(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            with self.assertRaises(ValueError) as ctx:
-                send_message(
-                    project="test-project",
-                    sender="invalid sender!",
-                    recipient="codex",
-                    msg_type="task_request",
-                    subject="Test",
-                    body="Body",
-                    oacp_dir=hub_dir,
-                )
-            self.assertIn("from", str(ctx.exception))
-
-    def test_invalid_type_rejected(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            with self.assertRaises(ValueError):
-                send_message(
-                    project="test-project",
-                    sender="claude",
-                    recipient="codex",
-                    msg_type="INVALID",
-                    subject="Test",
-                    body="Body",
-                    oacp_dir=hub_dir,
-                )
+    def test_invalid_fields_rejected(self):
+        for field, value, error in (
+            ("sender", "invalid sender!", "from"),
+            ("msg_type", "INVALID", "type"),
+            ("autonomy_hint", "totally_invalid_value", "autonomy_hint"),
+            ("suffix", "../../etc", "suffix"),
+            ("recipient", "..", "path component"),
+            ("sender", ".", "path component"),
+        ):
+            with (
+                self.subTest(field=field, value=value),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                args = dict(sender="claude", recipient="codex", msg_type="task_request")
+                args[field] = value
+                with self.assertRaisesRegex(ValueError, error):
+                    send_message(
+                        project="test-project", subject="Test", body="Body",
+                        oacp_dir=Path(tmp), **args,
+                    )
 
     def test_handoff_complete_body_validation(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -926,7 +902,6 @@ next_owner: "claude"
                 related_pr="99",
                 oacp_dir=hub_dir,
             )
-            from validate_message import _parse_simple_yaml
             content = Path(report["inbox_path"]).read_text()
             parsed = _parse_simple_yaml(content)
             errors = validate_message_dict(parsed)
@@ -945,100 +920,25 @@ next_owner: "claude"
                 autonomy_hint="auto_proceed",
                 oacp_dir=hub_dir,
             )
-            from validate_message import _parse_simple_yaml
             content = Path(report["inbox_path"]).read_text()
             self.assertIn("autonomy_hint: auto_proceed", content)
             parsed = _parse_simple_yaml(content)
             errors = validate_message_dict(parsed)
             self.assertEqual(errors, [], f"Validation errors: {errors}")
 
-    def test_invalid_autonomy_hint_rejected(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            with self.assertRaises(ValueError) as ctx:
-                send_message(
-                    project="test-project",
-                    sender="claude",
-                    recipient="codex",
-                    msg_type="task_request",
-                    subject="Autonomy hint",
-                    body="Body",
-                    autonomy_hint="totally_invalid_value",
-                    oacp_dir=hub_dir,
-                )
-            self.assertIn("autonomy_hint", str(ctx.exception))
-
-    def test_suffix_path_traversal_rejected(self):
-        """P1 fix: suffix with path separators must be rejected."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            with self.assertRaises(ValueError) as ctx:
-                send_message(
-                    project="test-project",
-                    sender="claude",
-                    recipient="codex",
-                    msg_type="task_request",
-                    subject="Test",
-                    body="Body",
-                    suffix="../../etc",
-                    oacp_dir=hub_dir,
-                )
-            self.assertIn("suffix", str(ctx.exception))
-
-    def test_dotdot_agent_name_rejected(self):
-        """P1 fix: '..' as agent name must be rejected."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            with self.assertRaises(ValueError) as ctx:
-                send_message(
-                    project="test-project",
-                    sender="claude",
-                    recipient="..",
-                    msg_type="task_request",
-                    subject="Test",
-                    body="Body",
-                    oacp_dir=hub_dir,
-                )
-            self.assertIn("path component", str(ctx.exception))
-
-    def test_dot_agent_name_rejected(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            with self.assertRaises(ValueError) as ctx:
-                send_message(
-                    project="test-project",
-                    sender=".",
-                    recipient="codex",
-                    msg_type="task_request",
-                    subject="Test",
-                    body="Body",
-                    oacp_dir=hub_dir,
-                )
-            self.assertIn("path component", str(ctx.exception))
-
 
 class TestMainCli(unittest.TestCase):
     def _run_main(self, args, stdin_text=None):
         """Run main() with given args, capturing stdout/stderr."""
-        old_argv = sys.argv
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-        sys.stdout = io.StringIO()
-        sys.stderr = io.StringIO()
-        try:
-            sys.argv = ["send_inbox_message.py"] + args
-            if stdin_text is not None:
-                sys.stdin = io.StringIO(stdin_text)
-                sys.stdin.isatty = lambda: False
+        stdin = sys.stdin if stdin_text is None else io.StringIO(stdin_text)
+        with (
+            mock.patch.object(sys, "argv", ["send_inbox_message.py", *args]),
+            mock.patch.object(sys, "stdin", stdin),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
             code = main()
-            stdout = sys.stdout.getvalue()
-            stderr = sys.stderr.getvalue()
-        finally:
-            sys.argv = old_argv
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
-            sys.stdin = sys.__stdin__
-        return code, stdout, stderr
+        return code, out.getvalue(), err.getvalue()
 
     def test_dry_run_prints_yaml(self):
         code, stdout, stderr = self._run_main([
@@ -1207,35 +1107,17 @@ class TestMainCli(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Piped stdin body", stdout)
 
-    def test_sender_inferred_from_oacp_agent_env(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with mock.patch.dict(os.environ, {"OACP_AGENT": "claude"}, clear=False):
-                code, stdout, stderr = self._run_main([
-                    "test-project",
-                    "--to", "codex",
-                    "--type", "task_request",
-                    "--subject", "Env sender",
-                    "--body", "Body",
-                    "--oacp-dir", tmpdir,
-                    "--dry-run",
-                ])
-        self.assertEqual(code, 0)
-        self.assertIn("from: claude", stdout)
-
-    def test_sender_inferred_from_agent_name_env(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with mock.patch.dict(os.environ, {"AGENT_NAME": "iris"}, clear=False):
-                code, stdout, stderr = self._run_main([
-                    "test-project",
-                    "--to", "codex",
-                    "--type", "task_request",
-                    "--subject", "Agent name sender",
-                    "--body", "Body",
-                    "--oacp-dir", tmpdir,
-                    "--dry-run",
-                ])
-        self.assertEqual(code, 0)
-        self.assertIn("from: iris", stdout)
+    def test_sender_inferred_from_environment(self):
+        for variable in ("OACP_AGENT", "AGENT_NAME"):
+            with self.subTest(variable=variable), tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.dict(os.environ, {variable: "sample"}, clear=True):
+                    code, stdout, stderr = self._run_main([
+                        "test-project", "--to", "codex", "--type", "task_request",
+                        "--subject", "Env sender", "--body", "Body",
+                        "--oacp-dir", tmp, "--dry-run",
+                    ])
+                self.assertEqual(code, 0, stderr)
+                self.assertIn("from: sample", stdout)
 
     def test_explicit_sender_wins_over_oacp_agent_env(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1256,9 +1138,9 @@ class TestMainCli(unittest.TestCase):
     def test_sender_inferred_from_single_matching_agent_card(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            _write_agent_card(root, "test-project", "iris", "codex")
+            _write_agent_card(root, "test-project", "sample", "codex")
             _write_agent_card(root, "test-project", "claude", "claude")
-            with mock.patch.dict(os.environ, {"OACP_RUNTIME": "codex"}, clear=False):
+            with mock.patch.dict(os.environ, {"OACP_RUNTIME": "codex"}, clear=True):
                 code, stdout, stderr = self._run_main([
                     "test-project",
                     "--to", "claude",
@@ -1269,38 +1151,25 @@ class TestMainCli(unittest.TestCase):
                     "--dry-run",
                 ])
         self.assertEqual(code, 0)
-        self.assertIn("from: iris", stdout)
+        self.assertIn("from: sample", stdout)
 
     def test_missing_sender_inference_exits_2(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with mock.patch.dict(os.environ, {}, clear=True):
-                code, stdout, stderr = self._run_main([
-                    "test-project",
-                    "--to", "codex",
-                    "--type", "task_request",
-                    "--subject", "No sender",
-                    "--body", "Body",
-                    "--oacp-dir", tmpdir,
-                ])
-        self.assertEqual(code, 2)
-        self.assertIn("Cannot infer sender", stderr)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {}, clear=True),
+        ):
+            args = [
+                "test-project", "--to", "codex", "--type", "task_request",
+                "--subject", "No sender", "--body", "Body", "--oacp-dir", tmp,
+            ]
+            code, _, stderr = self._run_main(args)
+            self.assertEqual(code, 2)
+            self.assertIn("Cannot infer sender", stderr)
 
-    def test_missing_sender_inference_json_error_exits_2(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with mock.patch.dict(os.environ, {}, clear=True):
-                code, stdout, stderr = self._run_main([
-                    "test-project",
-                    "--to", "codex",
-                    "--type", "task_request",
-                    "--subject", "No sender",
-                    "--body", "Body",
-                    "--oacp-dir", tmpdir,
-                    "--json",
-                ])
-        self.assertEqual(code, 2)
-        self.assertEqual(stderr, "")
-        data = json.loads(stdout)
-        self.assertIn("Cannot infer sender", data["error"])
+            code, stdout, stderr = self._run_main([*args, "--json"])
+            self.assertEqual(code, 2)
+            self.assertEqual(stderr, "")
+            self.assertIn("Cannot infer sender", json.loads(stdout)["error"])
 
 
 class TestSenderInference(unittest.TestCase):
@@ -1315,35 +1184,35 @@ class TestSenderInference(unittest.TestCase):
     def test_infer_sender_from_single_matching_agent_card(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            _write_agent_card(root, "demo", "iris", "codex")
+            _write_agent_card(root, "demo", "sample", "codex")
             _write_agent_card(root, "demo", "gemini", "gemini")
             sender = infer_sender(
                 "demo",
                 oacp_dir=root,
                 env={"OACP_RUNTIME": "codex"},
             )
-        self.assertEqual(sender, "iris")
+        self.assertEqual(sender, "sample")
 
     def test_infer_sender_from_agent_name_env(self):
         sender = infer_sender(
             "demo",
             oacp_dir=Path("/unused"),
-            env={"AGENT_NAME": "iris"},
+            env={"AGENT_NAME": "sample"},
         )
-        self.assertEqual(sender, "iris")
+        self.assertEqual(sender, "sample")
 
     def test_infer_sender_prefers_oacp_agent_over_agent_name(self):
         sender = infer_sender(
             "demo",
             oacp_dir=Path("/unused"),
-            env={"OACP_AGENT": "codex", "AGENT_NAME": "iris"},
+            env={"OACP_AGENT": "codex", "AGENT_NAME": "sample"},
         )
         self.assertEqual(sender, "codex")
 
     def test_infer_sender_rejects_ambiguous_matching_agent_cards(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            _write_agent_card(root, "demo", "iris", "codex")
+            _write_agent_card(root, "demo", "sample", "codex")
             _write_agent_card(root, "demo", "codex2", "codex")
             with self.assertRaises(ValueError) as ctx:
                 infer_sender(
@@ -1376,57 +1245,29 @@ class TestBroadcast(unittest.TestCase):
             parents = {Path(p).parent.parent.name for p in report["inbox_paths"]}
             self.assertEqual(parents, {"codex", "gemini"})
 
-    def test_broadcast_outbox_has_full_list(self):
-        """Outbox copy should have to: [codex, gemini]."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            report = send_message(
-                project="test-project",
-                sender="claude",
-                recipient="codex,gemini",
-                msg_type="notification",
-                subject="Outbox test",
-                body="Hello all",
-                oacp_dir=hub_dir,
-            )
             outbox_content = Path(report["outbox_path"]).read_text()
-            self.assertIn("codex", outbox_content)
-            self.assertIn("gemini", outbox_content)
-            # Should be a list format
-            self.assertIn("[", outbox_content)
+            self.assertIn("to: [", outbox_content)
+            self.assertEqual(yaml.safe_load(outbox_content)["to"], ["codex", "gemini"])
 
-    def test_broadcast_max_recipients(self):
-        """More than 10 recipients should be rejected."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            recipients = ",".join(f"agent{i}" for i in range(11))
-            with self.assertRaises(ValueError) as ctx:
-                send_message(
-                    project="test-project",
-                    sender="claude",
-                    recipient=recipients,
-                    msg_type="notification",
-                    subject="Too many",
-                    body="Body",
-                    oacp_dir=hub_dir,
-                )
-            self.assertIn("exceeds maximum", str(ctx.exception))
-
-    def test_broadcast_no_self_send(self):
-        """Sender in to list should be rejected."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            with self.assertRaises(ValueError) as ctx:
-                send_message(
-                    project="test-project",
-                    sender="claude",
-                    recipient="claude,codex",
-                    msg_type="notification",
-                    subject="Self send",
-                    body="Body",
-                    oacp_dir=hub_dir,
-                )
-            self.assertIn("must not include the sender", str(ctx.exception))
+    def test_invalid_broadcast_recipients(self):
+        for recipients, error in (
+            (",".join(f"agent{i}" for i in range(11)), "exceeds maximum"),
+            ("claude,codex", "must not include the sender"),
+        ):
+            with (
+                self.subTest(recipients=recipients),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                with self.assertRaisesRegex(ValueError, error):
+                    send_message(
+                        project="test-project",
+                        sender="claude",
+                        recipient=recipients,
+                        msg_type="notification",
+                        subject="Broadcast",
+                        body="Body",
+                        oacp_dir=Path(tmp),
+                    )
 
     def test_broadcast_handoff_rejected(self):
         """type:handoff + broadcast should error."""
@@ -1453,7 +1294,7 @@ class TestInReplyTo(unittest.TestCase):
     def test_explicit_conversation_id_wins_without_minting(self, mint):
         with tempfile.TemporaryDirectory() as tmpdir:
             hub_dir = Path(tmpdir)
-            explicit = "conv-20260828-iris-09"
+            explicit = "conv-20260828-sample-09"
             report = send_message(
                 project="test-project",
                 sender="claude",
@@ -1464,8 +1305,6 @@ class TestInReplyTo(unittest.TestCase):
                 conversation_id=explicit,
                 oacp_dir=hub_dir,
             )
-
-            from validate_message import _parse_simple_yaml
 
             data = _parse_simple_yaml(
                 Path(report["inbox_path"]).read_text(encoding="utf-8")
@@ -1490,8 +1329,6 @@ class TestInReplyTo(unittest.TestCase):
                 body="Question",
                 oacp_dir=hub_dir,
             )
-
-            from validate_message import _parse_simple_yaml
 
             parent_data = _parse_simple_yaml(
                 Path(parent["inbox_path"]).read_text(encoding="utf-8")
@@ -1660,36 +1497,17 @@ class TestInReplyTo(unittest.TestCase):
 
 
 class TestExpires(unittest.TestCase):
-    def test_expires_1h(self):
-        """--expires 1h should set expires_at ~1 hour from now."""
-        from send_inbox_message import parse_duration_to_expires
-        import datetime as _dt
-
-        base = _dt.datetime(2026, 2, 13, 12, 0, 0, tzinfo=_dt.timezone.utc)
-        result = parse_duration_to_expires("1h", base)
-        self.assertEqual(result, "2026-02-13T13:00:00Z")
-
-    def test_expires_2d(self):
-        """--expires 2d should set expires_at ~2 days from now."""
-        from send_inbox_message import parse_duration_to_expires
-        import datetime as _dt
-
-        base = _dt.datetime(2026, 2, 13, 12, 0, 0, tzinfo=_dt.timezone.utc)
-        result = parse_duration_to_expires("2d", base)
-        self.assertEqual(result, "2026-02-15T12:00:00Z")
-
-    def test_expires_30m(self):
-        from send_inbox_message import parse_duration_to_expires
-        import datetime as _dt
-
-        base = _dt.datetime(2026, 2, 13, 12, 0, 0, tzinfo=_dt.timezone.utc)
-        result = parse_duration_to_expires("30m", base)
-        self.assertEqual(result, "2026-02-13T12:30:00Z")
+    def test_expires_duration(self):
+        base = dt.datetime(2026, 2, 13, 12, tzinfo=dt.timezone.utc)
+        for duration, expected in (
+            ("1h", "2026-02-13T13:00:00Z"),
+            ("2d", "2026-02-15T12:00:00Z"),
+            ("30m", "2026-02-13T12:30:00Z"),
+        ):
+            with self.subTest(duration=duration):
+                self.assertEqual(parse_duration_to_expires(duration, base), expected)
 
     def test_expires_invalid(self):
-        """Invalid --expires should raise ValueError."""
-        from send_inbox_message import parse_duration_to_expires
-
         with self.assertRaises(ValueError):
             parse_duration_to_expires("abc")
 
@@ -1728,25 +1546,6 @@ class TestChannel(unittest.TestCase):
                 dry_run=True,
             )
             self.assertIn("channel: review", report["yaml"])
-
-
-class TestBackwardCompatSingleTo(unittest.TestCase):
-    def test_backward_compat_single_to(self):
-        """Single --to should still work as before."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            hub_dir = Path(tmpdir)
-            report = send_message(
-                project="test-project",
-                sender="claude",
-                recipient="codex",
-                msg_type="task_request",
-                subject="Single recipient",
-                body="Body",
-                oacp_dir=hub_dir,
-            )
-            self.assertEqual(report["to"], "codex")
-            self.assertIn("inbox_path", report)
-            self.assertNotIn("inbox_paths", report)
 
 
 if __name__ == "__main__":

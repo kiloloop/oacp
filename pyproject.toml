@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "oacp-cli"
-version = "0.5.5"
+version = "0.5.6"
 description = "Open Agent Coordination Protocol CLI for file-based multi-agent workflows"
 readme = "README.md"
 license = "Apache-2.0"
@@ -86,7 +86,9 @@ packages = ["oacp"]
 "scripts/add_agent.py" = "oacp/_scripts/add_agent.py"
 "scripts/agent_profile.py" = "oacp/_scripts/agent_profile.py"
 "scripts/oacp_inbox.py" = "oacp/_scripts/oacp_inbox.py"
+"scripts/_oacp_notify.py" = "oacp/_scripts/_oacp_notify.py"
 "scripts/_oacp_lock.py" = "oacp/_scripts/_oacp_lock.py"
+"scripts/trust_bootstrap.py" = "oacp/_scripts/trust_bootstrap.py"
 "scripts/oacp_watch.py" = "oacp/_scripts/oacp_watch.py"
 "scripts/setup_runtime.py" = "oacp/_scripts/setup_runtime.py"
 "scripts/preflight.py" = "oacp/_scripts/preflight.py"

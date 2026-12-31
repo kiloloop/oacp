@@ -30,6 +30,11 @@ class TestOacpCli(unittest.TestCase):
         code, stdout, stderr = self._run(["--help"])
         self.assertEqual(code, 0)
         self.assertIn("Usage: oacp", stdout)
+        for command in (
+            "agent", "inbox", "watch", "setup", "autonomy",
+            "envelope", "key", "verify", "trust",
+        ):
+            self.assertIn(command, stdout)
         self.assertEqual(stderr, "")
 
     def test_version(self) -> None:
@@ -39,20 +44,41 @@ class TestOacpCli(unittest.TestCase):
         self.assertEqual(stderr, "")
 
     @mock.patch("oacp.cli._run_script", return_value=0)
-    def test_dispatches_command(self, run_script) -> None:
-        code, stdout, stderr = self._run(["doctor", "--json"])
-        self.assertEqual(code, 0)
-        self.assertEqual(stdout, "")
-        self.assertEqual(stderr, "")
-        run_script.assert_called_once_with("oacp_doctor.py", ["--json"])
-
-    @mock.patch("oacp.cli._run_script", return_value=0)
-    def test_dispatches_add_agent(self, run_script) -> None:
-        code, stdout, stderr = self._run(["agent", "add", "demo", "alice", "--runtime", "claude"])
-        self.assertEqual(code, 0)
-        run_script.assert_called_once_with(
-            "add_agent.py", ["demo", "alice", "--runtime", "claude"]
-        )
+    def test_dispatches_command_arguments(self, run_script) -> None:
+        for command, script, args in (
+            (["doctor"], "oacp_doctor.py", ["--json"]),
+            (
+                ["agent", "add"], "add_agent.py",
+                ["demo", "alice", "--runtime", "claude"],
+            ),
+            (
+                ["session-init"], "codex_session_init.py",
+                ["--hook", "--project", "demo"],
+            ),
+            (["inbox"], "oacp_inbox.py", ["demo", "--agent", "codex"]),
+            (
+                ["watch"], "oacp_watch.py",
+                ["--agent", "codex", "--project", "demo", "--json"],
+            ),
+            (["setup"], "setup_runtime.py", ["claude", "--project", "demo"]),
+            (
+                ["autonomy", "outcome"], "record_autonomy_outcome.py",
+                ["/tmp/audit.yaml", "--decision", "approved"],
+            ),
+            (
+                ["envelope"], "envelope_compiler.py",
+                ["compile", "/tmp/msg.yaml", "--receiver", "claude"],
+            ),
+            (
+                ["trust"], "trust_cli.py",
+                ["pin-script", "/opt/tools/tidy.sh", "--project", "demo",
+                 "--agent", "claude", "--env", "OACP_DONE_TYPE"],
+            ),
+        ):
+            with self.subTest(command=command):
+                run_script.reset_mock()
+                self.assertEqual(self._run([*command, *args]), (0, "", ""))
+                run_script.assert_called_once_with(script, args)
 
     @mock.patch("os.execvp")
     @mock.patch("subprocess.run")
@@ -71,97 +97,6 @@ class TestOacpCli(unittest.TestCase):
         execvp.assert_not_called()
 
     @mock.patch("oacp.cli._run_script", return_value=0)
-    def test_dispatches_session_init(self, run_script) -> None:
-        code, stdout, stderr = self._run(
-            ["session-init", "--hook", "--project", "demo"]
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(stdout, "")
-        self.assertEqual(stderr, "")
-        run_script.assert_called_once_with(
-            "codex_session_init.py",
-            ["--hook", "--project", "demo"],
-        )
-
-    @mock.patch("oacp.cli._run_script", return_value=0)
-    def test_dispatches_inbox(self, run_script) -> None:
-        code, stdout, stderr = self._run(["inbox", "demo", "--agent", "codex"])
-        self.assertEqual(code, 0)
-        self.assertEqual(stdout, "")
-        self.assertEqual(stderr, "")
-        run_script.assert_called_once_with(
-            "oacp_inbox.py", ["demo", "--agent", "codex"]
-        )
-
-    @mock.patch("oacp.cli._run_script", return_value=0)
-    def test_dispatches_watch(self, run_script) -> None:
-        code, stdout, stderr = self._run(
-            ["watch", "--agent", "codex", "--project", "demo", "--json"]
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(stdout, "")
-        self.assertEqual(stderr, "")
-        run_script.assert_called_once_with(
-            "oacp_watch.py", ["--agent", "codex", "--project", "demo", "--json"]
-        )
-
-    @mock.patch("oacp.cli._run_script", return_value=0)
-    def test_dispatches_setup(self, run_script) -> None:
-        code, stdout, stderr = self._run(["setup", "claude", "--project", "demo"])
-        self.assertEqual(code, 0)
-        run_script.assert_called_once_with(
-            "setup_runtime.py", ["claude", "--project", "demo"]
-        )
-
-    @mock.patch("oacp.cli._run_script", return_value=0)
-    def test_dispatches_autonomy_outcome(self, run_script) -> None:
-        code, stdout, stderr = self._run([
-            "autonomy", "outcome",
-            "/tmp/audit.yaml",
-            "--decision",
-            "approved",
-        ])
-        self.assertEqual(code, 0)
-        self.assertEqual(stdout, "")
-        self.assertEqual(stderr, "")
-        run_script.assert_called_once_with(
-            "record_autonomy_outcome.py",
-            ["/tmp/audit.yaml", "--decision", "approved"],
-        )
-
-    @mock.patch("oacp.cli._run_script", return_value=0)
-    def test_dispatches_envelope(self, run_script) -> None:
-        code, stdout, stderr = self._run([
-            "envelope",
-            "compile",
-            "/tmp/msg.yaml",
-            "--receiver",
-            "claude",
-        ])
-        self.assertEqual(code, 0)
-        self.assertEqual(stdout, "")
-        self.assertEqual(stderr, "")
-        run_script.assert_called_once_with(
-            "envelope_compiler.py",
-            ["compile", "/tmp/msg.yaml", "--receiver", "claude"],
-        )
-
-    @mock.patch("oacp.cli._run_script", return_value=0)
-    def test_dispatches_trust_pin_script(self, run_script) -> None:
-        code, stdout, stderr = self._run([
-            "trust", "pin-script", "/opt/tools/tidy.sh",
-            "--project", "demo", "--agent", "claude", "--env", "OACP_DONE_TYPE",
-        ])
-        self.assertEqual(code, 0)
-        self.assertEqual(stdout, "")
-        self.assertEqual(stderr, "")
-        run_script.assert_called_once_with(
-            "trust_cli.py",
-            ["pin-script", "/opt/tools/tidy.sh", "--project", "demo",
-             "--agent", "claude", "--env", "OACP_DONE_TYPE"],
-        )
-
-    @mock.patch("oacp.cli._run_script", return_value=0)
     def test_help_for_subcommand(self, run_script) -> None:
         code, stdout, stderr = self._run(["help", "send"])
         self.assertEqual(code, 0)
@@ -174,19 +109,6 @@ class TestOacpCli(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(stdout, "")
         self.assertIn("unknown command", stderr)
-
-    def test_help_text_includes_new_commands(self) -> None:
-        code, stdout, stderr = self._run(["--help"])
-        self.assertEqual(code, 0)
-        self.assertIn("agent", stdout)
-        self.assertIn("inbox", stdout)
-        self.assertIn("watch", stdout)
-        self.assertIn("setup", stdout)
-        self.assertIn("autonomy", stdout)
-        self.assertIn("envelope", stdout)
-        self.assertIn("key", stdout)
-        self.assertIn("verify", stdout)
-        self.assertIn("trust", stdout)
 
     @mock.patch("oacp.cli._run_script", return_value=7)
     def test_remaining_commands_keep_their_dispatch(self, run_script) -> None:

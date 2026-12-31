@@ -24,8 +24,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
-from _oacp_constants import AGENT_RE, ALL_RUNTIMES
-from _oacp_yaml import YAMLMappingError, load_yaml_mapping
+from _oacp_constants import AGENT_RE, ALL_RUNTIMES, MESSAGE_TYPES
+from _oacp_yaml import YAMLMappingError, load_yaml_mapping, strip_inline_comment
 
 # ---------------------------------------------------------------------------
 # Schema definitions
@@ -54,20 +54,7 @@ ALLOWED_FIELDS = set(REQUIRED_FIELDS + OPTIONAL_FIELDS)
 
 ALLOWED_RUNTIMES = set(ALL_RUNTIMES)
 
-ALLOWED_MESSAGE_TYPES = {
-    "task_request",
-    "question",
-    "notification",
-    "handoff",
-    "handoff_complete",
-    "review_request",
-    "review_feedback",
-    "review_addressed",
-    "review_lgtm",
-    "follow_up",
-    "brainstorm_request",
-    "brainstorm_followup",
-}
+ALLOWED_MESSAGE_TYPES = set(MESSAGE_TYPES)
 
 SKILL_REQUIRED_FIELDS = {"id", "name", "description"}
 SKILL_OPTIONAL_FIELDS = {"tags", "examples"}
@@ -105,135 +92,73 @@ def _load_yaml(path: Path) -> Dict[str, Any]:
         raise ValueError("top-level YAML must be a mapping") from exc
 
 
+def _card_value(text: str, *, comments: bool = True) -> str | List[str]:
+    if text.startswith("[") and text.endswith("]"):
+        return [_unquote(item.strip()) for item in text[1:-1].split(",") if item.strip()]
+    return _unquote(strip_inline_comment(text) if comments else text)
+
+
 def _parse_simple_yaml(raw: str) -> Dict[str, Any]:
     """Minimal YAML parser for flat/nested key-value mappings with lists."""
     data: Dict[str, Any] = {}
-    lines = raw.splitlines()
-    i = 0
-    current_section: str | None = None
-    current_subsection: str | None = None
+    section: str | None = None
+    subsection: str | None = None
+    item: Dict[str, Any] | None = None
+    item_indent = 0
 
-    while i < len(lines):
-        line = lines[i]
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            i += 1
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text or text.startswith("#"):
             continue
-
         indent = len(line) - len(line.lstrip())
 
-        # List item
-        if stripped.startswith("- "):
-            item_text = stripped[2:].strip()
-            if current_subsection and current_section:
-                section = data.setdefault(current_section, {})
-                if not isinstance(section, dict):
-                    i += 1
-                    continue
-                lst = section.setdefault(current_subsection, [])
-                if not isinstance(lst, list):
-                    section[current_subsection] = []
-                    lst = section[current_subsection]
-                # Check if it's a dict item (has colon)
-                if ":" in item_text:
-                    item_dict: Dict[str, Any] = {}
-                    key, rest = item_text.split(":", 1)
-                    item_dict[key.strip()] = _unquote(rest.strip())
-                    # Read continuation lines at deeper indent
-                    i += 1
-                    while i < len(lines):
-                        next_line = lines[i]
-                        next_stripped = next_line.strip()
-                        next_indent = len(next_line) - len(next_line.lstrip())
-                        if not next_stripped or next_stripped.startswith("#"):
-                            i += 1
-                            continue
-                        if next_indent <= indent:
-                            break
-                        if ":" in next_stripped:
-                            k, v = next_stripped.split(":", 1)
-                            k = k.strip()
-                            v = v.strip()
-                            if v.startswith("[") and v.endswith("]"):
-                                item_dict[k] = [
-                                    _unquote(x.strip())
-                                    for x in v[1:-1].split(",")
-                                    if x.strip()
-                                ]
-                            else:
-                                item_dict[k] = _unquote(v)
-                        i += 1
-                    lst.append(item_dict)
-                    continue
-                else:
-                    lst.append(_unquote(item_text))
-            elif current_section:
-                lst = data.setdefault(current_section, [])
-                if not isinstance(lst, list):
-                    data[current_section] = []
-                    lst = data[current_section]
-                lst.append(_unquote(item_text))
-            i += 1
+        # Only a mapping in a nested list takes continuation lines.
+        if item is not None and indent > item_indent:
+            key, colon, value = text.partition(":")
+            if colon:
+                item[key.strip()] = _card_value(value.strip(), comments=False)
             continue
+        item = None
 
-        if ":" not in line:
-            i += 1
-            continue
-
-        key, rest = line.split(":", 1)
-        key = key.strip()
-        rest = rest.strip()
-
-        if indent == 0:
-            if not rest:
-                current_section = key
-                current_subsection = None
-                # Initialize list-typed top-level fields as [] not {}
-                if key == "skills":
-                    data.setdefault(key, [])
-                else:
-                    data.setdefault(key, {})
-            elif rest.startswith("[") and rest.endswith("]"):
-                inner = rest[1:-1]
-                data[key] = [_unquote(x.strip()) for x in inner.split(",") if x.strip()]
-                current_section = None
-                current_subsection = None
+        if text.startswith("- "):
+            if not section:
+                continue
+            parent = data.setdefault(section, {}) if subsection else data
+            if not isinstance(parent, dict):
+                continue
+            field = subsection or section
+            if not isinstance(parent.get(field), list):
+                parent[field] = []
+            value = text[2:].strip()
+            if subsection and ":" in value:
+                key, rest = value.split(":", 1)
+                item = {key.strip(): _unquote(rest.strip())}
+                item_indent = indent
+                parent[field].append(item)
             else:
-                data[key] = _unquote(_strip_comment(rest))
-                current_section = None
-                current_subsection = None
-        elif indent > 0 and current_section:
-            section = data.setdefault(current_section, {})
-            if isinstance(section, dict):
-                if not rest:
-                    current_subsection = key
-                    section.setdefault(key, [])
-                elif rest.startswith("[") and rest.endswith("]"):
-                    inner = rest[1:-1]
-                    section[key] = [_unquote(x.strip()) for x in inner.split(",") if x.strip()]
-                    current_subsection = None
+                parent[field].append(_unquote(value))
+            continue
+
+        key, colon, rest = text.partition(":")
+        if not colon:
+            continue
+        key, rest = key.strip(), rest.strip()
+        if indent == 0:
+            subsection = None
+            section = None if rest else key
+            if rest:
+                data[key] = _card_value(rest)
+            else:
+                data.setdefault(key, [] if key == "skills" else {})
+        elif section:
+            parent = data.setdefault(section, {})
+            if isinstance(parent, dict):
+                subsection = None if rest else key
+                if rest:
+                    parent[key] = _card_value(rest)
                 else:
-                    section[key] = _unquote(_strip_comment(rest))
-                    current_subsection = None
-
-        i += 1
-
+                    parent.setdefault(key, [])
     return data
-
-
-def _strip_comment(value: str) -> str:
-    """Strip inline YAML comments (# ...) from a scalar value."""
-    in_quote = False
-    quote_char = ""
-    for idx, ch in enumerate(value):
-        if ch in ("'", '"') and not in_quote:
-            in_quote = True
-            quote_char = ch
-        elif ch == quote_char and in_quote:
-            in_quote = False
-        elif ch == "#" and not in_quote:
-            return value[:idx].strip()
-    return value.strip()
 
 
 def _unquote(value: str) -> str:
@@ -324,81 +249,49 @@ def validate_agent_card(data: Dict[str, Any]) -> List[str]:
                 if tags is not None and not isinstance(tags, list):
                     errors.append(f"skills[{idx}]: 'tags' must be a list")
 
-    # capabilities — dict with list values
-    caps = data.get("capabilities")
-    if caps is not None:
-        if not isinstance(caps, dict):
-            errors.append("field 'capabilities' must be a mapping")
-        else:
-            for cap_key in ("tools", "languages", "domains"):
-                cap_val = caps.get(cap_key)
-                if cap_val is not None and not isinstance(cap_val, list):
-                    errors.append(f"capabilities.{cap_key} must be a list")
+    def section(name: str, *list_fields: str) -> Dict[str, Any]:
+        """Validate an optional mapping and its list fields in diagnostic order."""
+        value = data.get(name)
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            errors.append(f"field '{name}' must be a mapping")
+            return {}
+        for field in list_fields:
+            items = value.get(field)
+            if items is not None and not isinstance(items, list):
+                errors.append(f"{name}.{field} must be a list")
+        return value
 
-    # permissions
-    perms = data.get("permissions")
-    if perms is not None:
-        if not isinstance(perms, dict):
-            errors.append("field 'permissions' must be a mapping")
-        else:
-            for pf in ("allowed_dirs", "denied_dirs", "allowed_commands", "denied_commands",
-                        "github_operations"):
-                pv = perms.get(pf)
-                if pv is not None and not isinstance(pv, list):
-                    errors.append(f"permissions.{pf} must be a list")
-            # Validate github_operations entries against allowlist
-            gh_ops = perms.get("github_operations")
-            if isinstance(gh_ops, list):
-                for op in gh_ops:
-                    op_str = str(op).strip()
-                    if op_str and op_str not in ALLOWED_GITHUB_OPS:
-                        errors.append(
-                            f"permissions.github_operations: unknown operation '{op_str}'"
-                        )
+    section("capabilities", "tools", "languages", "domains")
+    permissions = section(
+        "permissions", "allowed_dirs", "denied_dirs", "allowed_commands",
+        "denied_commands", "github_operations",
+    )
+    operations = permissions.get("github_operations")
+    if isinstance(operations, list):
+        for op in operations:
+            name = str(op).strip()
+            if name and name not in ALLOWED_GITHUB_OPS:
+                errors.append(f"permissions.github_operations: unknown operation '{name}'")
 
-    # availability
-    avail = data.get("availability")
-    if avail is not None:
-        if not isinstance(avail, dict):
-            errors.append("field 'availability' must be a mapping")
-        else:
-            mct = avail.get("max_concurrent_tasks")
-            if mct is not None:
-                try:
-                    mct_val = _as_whole_number(mct)
-                    if mct_val <= 0:
-                        errors.append("availability.max_concurrent_tasks must be a positive integer")
-                except (ValueError, TypeError):
-                    errors.append("availability.max_concurrent_tasks must be an integer")
+    max_tasks = section("availability").get("max_concurrent_tasks")
+    if max_tasks is not None:
+        try:
+            if _as_whole_number(max_tasks) <= 0:
+                errors.append("availability.max_concurrent_tasks must be a positive integer")
+        except (ValueError, TypeError):
+            errors.append("availability.max_concurrent_tasks must be an integer")
 
-    # protocol
-    proto = data.get("protocol")
-    if proto is not None:
-        if not isinstance(proto, dict):
-            errors.append("field 'protocol' must be a mapping")
-        else:
-            smt = proto.get("supported_message_types")
-            if smt is not None:
-                if not isinstance(smt, list):
-                    errors.append("protocol.supported_message_types must be a list")
-                else:
-                    for mt in smt:
-                        mt_str = str(mt).strip()
-                        if mt_str and mt_str not in ALLOWED_MESSAGE_TYPES:
-                            errors.append(
-                                f"protocol.supported_message_types: unknown type '{mt_str}'"
-                            )
+    protocol = section("protocol", "supported_message_types")
+    types = protocol.get("supported_message_types")
+    if isinstance(types, list):
+        for item in types:
+            name = str(item).strip()
+            if name and name not in ALLOWED_MESSAGE_TYPES:
+                errors.append(f"protocol.supported_message_types: unknown type '{name}'")
 
-    # routing_rules
-    rr = data.get("routing_rules")
-    if rr is not None:
-        if not isinstance(rr, dict):
-            errors.append("field 'routing_rules' must be a mapping")
-        else:
-            for rr_key in ("primary", "avoid"):
-                rr_val = rr.get(rr_key)
-                if rr_val is not None and not isinstance(rr_val, list):
-                    errors.append(f"routing_rules.{rr_key} must be a list")
+    section("routing_rules", "primary", "avoid")
 
     # trust_level
     tl = data.get("trust_level")
@@ -409,30 +302,24 @@ def validate_agent_card(data: Dict[str, Any]) -> List[str]:
                 f"field 'trust_level' must be one of: {', '.join(sorted(ALLOWED_TRUST_LEVELS))}"
             )
 
-    # quota
-    qt = data.get("quota")
-    if qt is not None:
-        if not isinstance(qt, dict):
-            errors.append("field 'quota' must be a mapping")
-        else:
-            rd = qt.get("reset_day")
-            if rd is not None:
-                try:
-                    rd_val = _as_whole_number(rd)
-                    if rd_val < 1 or rd_val > 28:
-                        errors.append("quota.reset_day must be an integer between 1 and 28")
-                except (ValueError, TypeError):
-                    errors.append("quota.reset_day must be an integer")
-            wt = qt.get("warn_threshold")
-            if wt is not None:
-                try:
-                    if isinstance(wt, bool):
-                        raise ValueError(f"not a number: {wt!r}")
-                    wt_val = float(wt)
-                    if not 0.0 <= wt_val <= 1.0:  # so that NaN is refused too
-                        errors.append("quota.warn_threshold must be a float between 0.0 and 1.0")
-                except (ValueError, TypeError, OverflowError):
-                    errors.append("quota.warn_threshold must be a float")
+    quota = section("quota")
+    reset_day = quota.get("reset_day")
+    if reset_day is not None:
+        try:
+            if not 1 <= _as_whole_number(reset_day) <= 28:
+                errors.append("quota.reset_day must be an integer between 1 and 28")
+        except (ValueError, TypeError):
+            errors.append("quota.reset_day must be an integer")
+
+    threshold = quota.get("warn_threshold")
+    if threshold is not None:
+        try:
+            if isinstance(threshold, bool):
+                raise ValueError(f"not a number: {threshold!r}")
+            if not 0.0 <= float(threshold) <= 1.0:  # reject NaN too
+                errors.append("quota.warn_threshold must be a float between 0.0 and 1.0")
+        except (ValueError, TypeError, OverflowError):
+            errors.append("quota.warn_threshold must be a float")
 
     return errors
 

@@ -23,10 +23,8 @@ from __future__ import annotations
 import argparse
 import copy
 from contextlib import contextmanager
-import os
 import stat
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence
 
@@ -43,7 +41,9 @@ except ImportError:  # pragma: no cover
 from _oacp_constants import (
     AGENT_RE,
     ALL_RUNTIMES,
+    _atomic_replace_file,
     _template_path,
+    existing_agent_names,
     is_agent_dir,
 )
 
@@ -98,26 +98,7 @@ def _atomic_write_profile(path: Path, data: Dict[str, Any]) -> None:
     """Atomically replace one profile while preserving its existing mode."""
     content = _dump_yaml(data)
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
-    temp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-            temp_path = Path(handle.name)
-        os.chmod(temp_path, mode)
-        os.replace(temp_path, path)
-        temp_path = None
-    finally:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink()
+    _atomic_replace_file(path, content, mode=mode)
 
 
 def _new_profile(
@@ -258,25 +239,18 @@ def _identity_from_projects(
             except (OSError, ValueError):
                 continue
 
-    runtime = next(
-        (
-            str(card["runtime"])
-            for card in cards
-            if card.get("runtime") in ALL_RUNTIMES
-        ),
-        "",
+    def first_runtime(sources: List[Dict[str, Any]]) -> Optional[str]:
+        for source in sources:
+            if source.get("runtime") in ALL_RUNTIMES:
+                return str(source["runtime"])
+        return None
+
+    runtime = (
+        first_runtime(cards)
+        or (name if name in VALID_RUNTIMES else None)
+        or first_runtime(statuses)
+        or "unknown"
     )
-    if not runtime and name in ALL_RUNTIMES and name != "unknown":
-        runtime = name
-    if not runtime:
-        runtime = next(
-            (
-                str(status["runtime"])
-                for status in statuses
-                if status.get("runtime") in ALL_RUNTIMES
-            ),
-            "unknown",
-        )
 
     model = next(
         (
@@ -429,8 +403,6 @@ def resolve_agent_profile(
         return global_data
 
     project_data = load_project_card(oacp_root, project, name)
-    if global_data is None and project_data is None:
-        return None
     if global_data is None:
         return project_data
     if project_data is None:
@@ -513,15 +485,9 @@ def cmd_list(args: argparse.Namespace, oacp_root: Path) -> int:
             if is_agent_dir(d) and (d / "profile.yaml").is_file():
                 global_names.add(d.name)
 
-    # Project agents
-    project_names: set = set()
-    if project:
-        project_agents_dir = oacp_root / "projects" / project / "agents"
-        if project_agents_dir.is_dir():
-            for d in sorted(project_agents_dir.iterdir()):
-                if is_agent_dir(d):
-                    project_names.add(d.name)
-
+    project_names = (
+        set(existing_agent_names(oacp_root / "projects" / project)) if project else set()
+    )
     all_names = sorted(global_names | project_names)
 
     if not all_names:
@@ -623,8 +589,6 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     args = parser.parse_args(list(argv))
     if args.subcommand is None:
         parser.print_help()
-        return args
-
     return args
 
 

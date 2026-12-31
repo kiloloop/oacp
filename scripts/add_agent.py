@@ -21,41 +21,16 @@ from _oacp_constants import (
     validate_project_name as _validate_project_name,
     workspace_layout,
     CREATABLE_RUNTIMES,
+    MESSAGE_TYPES,
     _template_path,
     _write_if_missing,
     utc_now_iso,
 )
 from agent_profile import load_global_profile, upsert_global_profile
 
-CODEX_SUPPORTED_MESSAGE_TYPES = (
-    "task_request",
-    "question",
-    "notification",
-    "handoff",
-    "handoff_complete",
-    "review_request",
-    "review_feedback",
-    "review_addressed",
-    "review_lgtm",
-    "follow_up",
-    "brainstorm_request",
-    "brainstorm_followup",
-)
-
-CLAUDE_SUPPORTED_MESSAGE_TYPES = (
-    "task_request",
-    "question",
-    "notification",
-    "handoff",
-    "handoff_complete",
-    "review_request",
-    "review_feedback",
-    "review_addressed",
-    "review_lgtm",
-    "follow_up",
-    "brainstorm_request",
-    "brainstorm_followup",
-)
+# Both runtimes support the full protocol. Keep their existing module names.
+CODEX_SUPPORTED_MESSAGE_TYPES = MESSAGE_TYPES
+CLAUDE_SUPPORTED_MESSAGE_TYPES = MESSAGE_TYPES
 
 
 def _load_runtime_capabilities() -> Dict[str, Any]:
@@ -168,16 +143,8 @@ def _render_agent_card_yaml(
         f'outbox_path: "agents/{agent_name}/outbox/"',
         1,
     )
-    if runtime == "claude":
-        template, _ = _merge_supported_message_types_yaml(
-            template,
-            CLAUDE_SUPPORTED_MESSAGE_TYPES,
-        )
-    elif runtime == "codex":
-        template, _ = _merge_supported_message_types_yaml(
-            template,
-            CODEX_SUPPORTED_MESSAGE_TYPES,
-        )
+    if runtime in ("claude", "codex"):
+        template, _ = _merge_supported_message_types_yaml(template, MESSAGE_TYPES)
     return template
 
 
@@ -333,25 +300,20 @@ def add_agent(
     created_files: List[str] = []
     skipped_files: List[str] = []
 
+    def write_if_missing(path: Path, content: str) -> None:
+        created = _write_if_missing(path, content)
+        target = created_files if created else skipped_files
+        target.append(str(path.relative_to(project_dir)))
+
     # Add only this agent's shared-layout directories and placeholders.
     for relative_dir, keep in workspace_layout((agent_name,), scope="agent"):
         dirpath = project_dir / relative_dir
         dirpath.mkdir(parents=True, exist_ok=True)
         if keep:
-            gitkeep = dirpath / ".gitkeep"
-            if _write_if_missing(gitkeep, ""):
-                created_files.append(str(gitkeep.relative_to(project_dir)))
-            else:
-                skipped_files.append(str(gitkeep.relative_to(project_dir)))
+            write_if_missing(dirpath / ".gitkeep", "")
 
-    config_path = agent_dir / "config.yaml"
-    if _write_if_missing(config_path, _receiver_config_template()):
-        created_files.append(str(config_path.relative_to(project_dir)))
-    else:
-        skipped_files.append(str(config_path.relative_to(project_dir)))
+    write_if_missing(agent_dir / "config.yaml", _receiver_config_template())
 
-    # Check for global profile defaults
-    global_profile = None
     try:
         global_profile = load_global_profile(oacp_root, agent_name)
     except (OSError, ValueError) as exc:
@@ -361,30 +323,20 @@ def add_agent(
 
     # Optional runtime-specific files
     registry_model: Optional[str] = None
-    registry_description: Optional[str] = None
     if runtime is not None:
         caps = _load_runtime_capabilities().get(runtime, {})
-        # If global profile exists, use its identity fields as defaults
-        if global_profile:
-            if global_profile.get("model"):
-                caps["model"] = global_profile["model"]
+        if global_profile and global_profile.get("model"):
+            caps["model"] = global_profile["model"]
 
-        status_content = _render_status_yaml(agent_name, runtime, caps)
-        status_path = agent_dir / "status.yaml"
-        if _write_if_missing(status_path, status_content):
-            created_files.append(str(status_path.relative_to(project_dir)))
-        else:
-            skipped_files.append(str(status_path.relative_to(project_dir)))
-
-        card_content = _render_agent_card_yaml(agent_name, runtime, caps, global_profile)
-        card_path = agent_dir / "agent_card.yaml"
-        if _write_if_missing(card_path, card_content):
-            created_files.append(str(card_path.relative_to(project_dir)))
-        else:
-            skipped_files.append(str(card_path.relative_to(project_dir)))
+        write_if_missing(
+            agent_dir / "status.yaml", _render_status_yaml(agent_name, runtime, caps)
+        )
+        write_if_missing(
+            agent_dir / "agent_card.yaml",
+            _render_agent_card_yaml(agent_name, runtime, caps, global_profile),
+        )
 
         registry_model = str(caps.get("model", runtime))
-        registry_description = f"{agent_name} agent ({runtime} runtime)"
 
     registry_runtime = runtime or (
         agent_name if agent_name in CREATABLE_RUNTIMES else "unknown"
@@ -395,7 +347,6 @@ def add_agent(
         registry_runtime,
         projects=[project_name],
         model=registry_model,
-        description=registry_description,
     )
 
     return {
@@ -426,12 +377,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     agent_dir = result["agent_dir"]
     print(f"Agent '{args.agent_name}' added to project '{args.project_name}':")
     print(f"  {agent_dir}")
-    if result["created_files"]:
-        for f in result["created_files"]:
-            print(f"  + {f}")
-    if result["skipped_files"]:
-        for f in result["skipped_files"]:
-            print(f"  ~ {f} (already exists, skipped)")
+    for f in result["created_files"]:
+        print(f"  + {f}")
+    for f in result["skipped_files"]:
+        print(f"  ~ {f} (already exists, skipped)")
     registry = result["registry_update"]
     marker = "+" if registry["action"] == "created" else "~"
     print(

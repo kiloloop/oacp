@@ -26,19 +26,23 @@ from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequ
 import yaml
 
 from _oacp_constants import (
+    AUTONOMY_EXTERNAL_SIDE_EFFECT_ACTIONS as POLICY_ACTIONS,
+    NUMERIC_THRESHOLD_KEYS,
+    POLICY_THRESHOLD_KEYS,
     REPO_SLUG_RE,
+    VALID_AUTONOMY_MODES as VALID_MODES,
     SPEC_VERSION,
     atomic_replace_bytes,
     atomic_replace_yaml,
+    continuation_grant_config_errors,
     locked_audit,
+    private_review_config_errors,
     utc_now_iso,
 )
 from _oacp_yaml import bounded, too_much
 from validate_message import validate_message_dict
 
 
-VALID_MODES = {"always_pause", "auto_review"}
-POLICY_ACTIONS = {"pause", "allow_pr_artifacts", "allow"}
 AUTONOMY_AUDIT_SCHEMA_VERSION = 2
 # The serving-model signal a session exports for audit instrumentation. This
 # names the model actually serving the invoking session — never the model a
@@ -56,15 +60,6 @@ _MODEL_CONTEXT_SUFFIX_RE = re.compile(r"^(?P<base>[^\[\]]+)\[(?P<context>[^\[\]]
 # recorded as an explicit unknown that keeps the raw text.
 RUNTIME_EFFORT_ENV_VAR = "OACP_RUNTIME_EFFORT"
 RUNTIME_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-NUMERIC_THRESHOLD_KEYS = ("max_estimated_minutes", "max_expected_files_touched")
-POLICY_THRESHOLD_KEYS = (
-    "destructive_ops",
-    "external_side_effects",
-    "auth_config_or_secrets",
-    "dependency_changes",
-    "public_visibility",
-    "git_push_or_deploy",
-)
 
 LEGACY_PROFILE_BOOL_FIELDS = (
     "destructive_ops",
@@ -72,14 +67,6 @@ LEGACY_PROFILE_BOOL_FIELDS = (
     "touches_auth_config_or_secrets",
     "touches_dependencies",
     "public_visibility",
-)
-SIDE_EFFECT_BOOL_FIELDS = (
-    "creates_or_updates_pr",
-    "comments_on_github",
-    "commits_changes",
-    "merges_pr",
-    "files_issues",
-    "sends_oacp_reply_only",
 )
 # Declarable granular side-effect capabilities. This tuple is the single
 # vocabulary for three surfaces at once — sender declarations, continuation
@@ -92,6 +79,7 @@ COVERABLE_CONTINUATION_FIELDS = (
     "merges_pr",
     "files_issues",
 )
+SIDE_EFFECT_BOOL_FIELDS = (*COVERABLE_CONTINUATION_FIELDS, "sends_oacp_reply_only")
 COMPLETE_PROFILE_FIELDS = (
     "estimated_minutes",
     "risk_tier",
@@ -435,6 +423,12 @@ NON_DEMOTABLE_SENSITIVE_PATTERNS = (
 
 AMBIGUOUS_SCOPE_PATTERNS = (
     ("all files", re.compile(r"\ball\s+files\b", re.IGNORECASE)),
+)
+
+GUARDRAILS_ADVISORY_PATTERNS = (
+    SIDE_EFFECT_VERB_PATTERNS
+    + tuple((label, pattern) for label, pattern, _ in DECLARATION_AWARE_SENSITIVE_PATTERNS)
+    + AMBIGUOUS_SCOPE_PATTERNS
 )
 
 PROFILELESS_ONLY_RISK_PATTERNS = (
@@ -822,29 +816,8 @@ def validate_receiver_config(config: Dict[str, Any]) -> List[str]:
     if not isinstance(allow_without_profile, list):
         errors.append("autonomy.allow_without_task_profile must be a list")
 
-    grants = autonomy.get("continuation_grants", {})
-    if grants is None:
-        grants = {}
-    if not isinstance(grants, dict):
-        errors.append("autonomy.continuation_grants must be a mapping")
-    elif "enabled" in grants and not isinstance(grants.get("enabled"), bool):
-        errors.append("autonomy.continuation_grants.enabled must be a boolean")
-
-    if not isinstance(autonomy.get("allow_private_reviews", False), bool):
-        errors.append("autonomy.allow_private_reviews must be a boolean")
-
-    private_repos = autonomy.get("private_repo_allowlist", [])
-    if private_repos is None:
-        private_repos = []
-    if not isinstance(private_repos, list):
-        errors.append("autonomy.private_repo_allowlist must be a list")
-    else:
-        for repo in private_repos:
-            if not isinstance(repo, str) or not REPO_SLUG_RE.fullmatch(repo):
-                errors.append(
-                    "autonomy.private_repo_allowlist entries must use owner/repo"
-                )
-
+    errors.extend(continuation_grant_config_errors(autonomy))
+    errors.extend(private_review_config_errors(autonomy))
     return errors
 
 
@@ -1499,22 +1472,15 @@ def _collect_lexical_provenance(
 
 
 def _gate3_body(body: str, notes: List[Dict[str, str]]) -> str:
-    fence_matches = list(GUARDRAILS_FENCE_RE.finditer(body))
-    advisory_patterns = (
-        SIDE_EFFECT_VERB_PATTERNS
-        + tuple(
-            (label, pattern)
-            for label, pattern, _profile_field in DECLARATION_AWARE_SENSITIVE_PATTERNS
-        )
-        + AMBIGUOUS_SCOPE_PATTERNS
-    )
-    for fence_match in fence_matches:
+    def record_fence(fence_match: re.Match[str]) -> str:
         _record_lexical_note(notes, "guardrails_section_skipped", "oacp-guardrails")
         content = fence_match.group("content")
-        for label, pattern in advisory_patterns:
+        for label, pattern in GUARDRAILS_ADVISORY_PATTERNS:
             if pattern.search(content):
                 _record_lexical_note(notes, "lexical_advisory_guardrails", label)
-    return GUARDRAILS_FENCE_RE.sub("\n", body)
+        return "\n"
+
+    return GUARDRAILS_FENCE_RE.sub(record_fence, body)
 
 
 def _first_effective_match(
@@ -1808,14 +1774,14 @@ def find_prior_evaluations(
     ]
 
 
-def _prior_evaluation_id(prior: Mapping[str, Any], receiver: str) -> str:
+def _prior_evaluation_id(prior: Mapping[str, Any], receiver: Optional[str] = None) -> str:
     """A prior's on-disk evaluation_id, or the deterministic identity it
     will be stamped with (``supersede_audit_record`` and adoption both use
     the same derivation, so a computed reference always resolves)."""
     return str(
         prior.get("evaluation_id")
         or evaluation_identity(
-            receiver,
+            str(prior.get("receiver") or "") if receiver is None else receiver,
             str(prior.get("message_id") or ""),
             str(prior.get("message_sha256") or ""),
             str(prior.get("created_at_utc") or ""),
@@ -1876,12 +1842,7 @@ def _supersede_audit_record_locked(
     if not result.get("completed_at_utc"):
         result["completed_at_utc"] = utc_now_iso(now_utc)
     if not record.get("evaluation_id"):
-        record["evaluation_id"] = evaluation_identity(
-            str(record.get("receiver") or ""),
-            str(record.get("message_id") or ""),
-            str(record.get("message_sha256") or ""),
-            str(record.get("created_at_utc") or ""),
-        )
+        record["evaluation_id"] = _prior_evaluation_id(record)
     record["superseded_by_evaluation_id"] = superseded_by
     atomic_replace_yaml(audit_path, record)
 
@@ -3236,35 +3197,6 @@ def _parse_reauthorization(
     return parsed
 
 
-def _reauth_numeric_budget(
-    channel: str,
-    scope: Optional[Dict[str, Any]],
-    scope_key: str,
-    policy: Optional[Dict[str, Any]],
-    threshold_key: str,
-) -> Optional[int]:
-    """Effective numeric budget an answer's scope grants on one channel.
-
-    The receiver-side human is unbounded. Sender authority is bounded by
-    the receiver's own admission policy — a sender re-authorization can
-    never authorize more than the receiver's thresholds would have
-    auto-accepted at admission (the party whose under-declaration caused
-    the breach cannot self-serve unlimited scope). Without a resolvable
-    policy the sender channel extends nothing (fail closed).
-    """
-    granted = scope.get(scope_key) if isinstance(scope, dict) else None
-    if channel == "receiver_human":
-        return granted if isinstance(granted, int) else None
-    if channel != "sender_reply" or not isinstance(granted, int):
-        return None
-    if not isinstance(policy, dict):
-        return None
-    cap = policy.get("thresholds", {}).get(threshold_key)
-    if not isinstance(cap, int):
-        return None
-    return min(granted, cap)
-
-
 def _sender_may_grant_field(
     key: str,
     policy: Optional[Dict[str, Any]],
@@ -3304,25 +3236,6 @@ def _sender_may_grant_field(
     )
 
 
-def _reauth_boolean_grants(
-    channel: str,
-    scope: Optional[Dict[str, Any]],
-    policy: Optional[Dict[str, Any]],
-    envelope: Optional[Dict[str, Any]],
-) -> FrozenSet[str]:
-    """Boundary actions an answer's scope grants on one channel."""
-    if not isinstance(scope, dict):
-        return frozenset()
-    granted = {key for key in CONTINUATION_SIDE_EFFECT_FIELDS if scope.get(key) is True}
-    if channel == "receiver_human":
-        return frozenset(granted)
-    if channel != "sender_reply":
-        return frozenset()
-    return frozenset(
-        key for key in granted if _sender_may_grant_field(key, policy, envelope)
-    )
-
-
 def _reauth_effective_scope(
     channel: str,
     scope: Optional[Dict[str, Any]],
@@ -3344,17 +3257,27 @@ def _reauth_effective_scope(
         ("max_actual_minutes", "max_estimated_minutes"),
         ("max_actual_files_touched", "max_expected_files_touched"),
     ):
-        if scope_key not in scope:
+        granted = scope.get(scope_key)
+        if not isinstance(granted, int):
             continue
-        budget = _reauth_numeric_budget(
-            channel, scope, scope_key, policy, threshold_key
-        )
-        if budget is not None:
-            effective[scope_key] = budget
-    grants = _reauth_boolean_grants(channel, scope, policy, envelope)
+        if channel == "receiver_human":
+            effective[scope_key] = granted
+        elif channel == "sender_reply" and isinstance(policy, dict):
+            # Without a receiver cap, a sender cannot extend this budget.
+            cap = policy.get("thresholds", {}).get(threshold_key)
+            if isinstance(cap, int):
+                effective[scope_key] = min(granted, cap)
+
+    granted_fields = {key for key in CONTINUATION_SIDE_EFFECT_FIELDS if scope.get(key) is True}
+    if channel == "sender_reply":
+        granted_fields = {
+            key for key in granted_fields if _sender_may_grant_field(key, policy, envelope)
+        }
+    elif channel != "receiver_human":
+        granted_fields.clear()
     for key in CONTINUATION_SIDE_EFFECT_FIELDS:
         if key in COVERABLE_CONTINUATION_FIELDS or key in scope:
-            effective[key] = key in grants
+            effective[key] = key in granted_fields
     return effective
 
 
@@ -3480,7 +3403,8 @@ def _arbitrate_reauthorization(
     # scope is the durable value later checkpoints consume. They diverge
     # exactly when a sender asked past the receiver's own policy.
     block["requested_scope"] = scope
-    block["scope"] = _reauth_effective_scope(governing, scope, policy, envelope)
+    effective = _reauth_effective_scope(governing, scope, policy, envelope)
+    block["scope"] = effective
 
     if answer["decision"] == "declined":
         block["disposition"] = "declined"
@@ -3489,57 +3413,34 @@ def _arbitrate_reauthorization(
     decided = dt.datetime.strptime(answer["decided_at_utc"], "%Y-%m-%dT%H:%M:%SZ")
     paused = dt.datetime.strptime(paused_at, "%Y-%m-%dT%H:%M:%SZ")
     fresh = decided >= paused
-    scope_less = scope is None
-    boolean_grants = _reauth_boolean_grants(governing, scope, policy, envelope)
-    files_cap = (
-        policy.get("thresholds", {}).get("max_expected_files_touched")
-        if isinstance(policy, dict)
-        else None
-    )
-    minutes_cap = (
-        policy.get("thresholds", {}).get("max_estimated_minutes")
-        if isinstance(policy, dict)
-        else None
-    )
+    thresholds = policy.get("thresholds", {}) if isinstance(policy, dict) else {}
+    files_cap = thresholds.get("max_expected_files_touched")
+    minutes_cap = thresholds.get("max_estimated_minutes")
 
-    def numeric_covered(actual: int, scope_key: str, threshold_key: str) -> bool:
-        budget = _reauth_numeric_budget(
-            governing, scope, scope_key, policy, threshold_key
+    # Use the scope we just recorded. Only a fresh scope-less answer can
+    # clear the current pause without a durable grant, and a sender still
+    # cannot exceed the receiver's admission policy.
+    def numeric_covered(actual: int, scope_key: str, cap: Any) -> bool:
+        if effective is not None:
+            budget = effective.get(scope_key)
+            return budget is not None and actual <= budget
+        return fresh and (
+            governing == "receiver_human" or (isinstance(cap, int) and actual <= cap)
         )
-        if budget is not None:
-            return actual <= budget
-        if not (scope_less and fresh):
-            return False
-        # A fresh scope-less approval clears exactly the extent recorded at
-        # the pause it answers — unbounded for the receiver-side human,
-        # within the receiver's admission caps for the sender.
-        if governing == "receiver_human":
-            return True
-        cap = minutes_cap if threshold_key == "max_estimated_minutes" else files_cap
-        return isinstance(cap, int) and actual <= cap
 
     def boundary_covered(key: str) -> bool:
-        if key in boolean_grants:
-            return True
-        # A fresh scope-less approval also clears the boundary fields of
-        # the pause it answers, within the channel's grant bounds; nothing
-        # durable is recorded (scope stays None).
-        if not (scope_less and fresh):
-            return False
-        if governing == "receiver_human":
-            return True
-        return _sender_may_grant_field(key, policy, envelope)
+        if effective is not None:
+            return key in CONTINUATION_SIDE_EFFECT_FIELDS and effective.get(key) is True
+        return fresh and (
+            governing == "receiver_human" or _sender_may_grant_field(key, policy, envelope)
+        )
 
     uncovered: List[str] = []
     for field in breached_fields:
         if field == "actual_minutes":
-            covered = numeric_covered(
-                actual_minutes, "max_actual_minutes", "max_estimated_minutes"
-            )
+            covered = numeric_covered(actual_minutes, "max_actual_minutes", minutes_cap)
         elif field == "actual_files_touched":
-            covered = numeric_covered(
-                actual_files, "max_actual_files_touched", "max_expected_files_touched"
-            )
+            covered = numeric_covered(actual_files, "max_actual_files_touched", files_cap)
         else:
             covered = boundary_covered(field.rpartition(".")[2])
         if not covered:
@@ -3550,10 +3451,10 @@ def _arbitrate_reauthorization(
         return
     if fresh:
         cleared_at = answer["decided_at_utc"]
-    elif _is_recorded_standing_answer(governing, answer, block["scope"], standing):
+    elif _is_recorded_standing_answer(governing, answer, effective, standing):
         cleared_at = paused_at
     elif _prospective_answer(
-        answer, scope_less, standing, answer_floor_utc, work_started_utc
+        answer, scope is None, standing, answer_floor_utc, work_started_utc
     ):
         cleared_at = paused_at
     else:
@@ -3634,24 +3535,23 @@ def evaluate_threshold_checkpoint(
     than the actuals' ``work_started_at_utc``; any other answer decided
     before the pause is refused rather than recorded as a clear.
     """
-    checkpoint: Dict[str, Any] = {
-        "evaluated": False,
-        "actual_minutes": None,
-        "actual_files_touched": None,
-        "side_effects_actual": {},
-        "breached": False,
-        "breached_fields": [],
-        "declaration_errors": [],
-        "breach_basis": None,
-        "breach_sub_basis": None,
-        "paused_at_utc": None,
-        "action": "not_evaluated",
-        "predicted_risk_materialized": False,
-        "completed_at_utc": None,
-        "reauthorization": _default_reauthorization_block(),
-    }
     if not actuals or not envelope:
-        return checkpoint
+        return {
+            "evaluated": False,
+            "actual_minutes": None,
+            "actual_files_touched": None,
+            "side_effects_actual": {},
+            "breached": False,
+            "breached_fields": [],
+            "declaration_errors": [],
+            "breach_basis": None,
+            "breach_sub_basis": None,
+            "paused_at_utc": None,
+            "action": "not_evaluated",
+            "predicted_risk_materialized": False,
+            "completed_at_utc": None,
+            "reauthorization": _default_reauthorization_block(),
+        }
 
     actual_minutes = _actual_nonnegative_int(actuals, "actual_minutes")
     actual_files = _actual_nonnegative_int(actuals, "actual_files_touched")
@@ -3799,7 +3699,7 @@ def evaluate_threshold_checkpoint(
             envelope,
             standing=standing,
             answer_floor_utc=answer_floor_utc,
-            work_started_utc=(actuals or {}).get("work_started_at_utc"),
+            work_started_utc=actuals.get("work_started_at_utc"),
         )
         if reauth_block["disposition"] == "resumed":
             action = "resumed_after_reauthorization"
@@ -3822,7 +3722,7 @@ def evaluate_threshold_checkpoint(
     else:
         predicted_value = predicted if isinstance(predicted, bool) else breached
 
-    checkpoint.update({
+    return {
         "evaluated": True,
         "actual_minutes": actual_minutes,
         "actual_files_touched": actual_files,
@@ -3837,8 +3737,7 @@ def evaluate_threshold_checkpoint(
         "predicted_risk_materialized": predicted_value,
         "completed_at_utc": _actual_utc_text(actuals, "completed_at_utc"),
         "reauthorization": reauth_block,
-    })
-    return checkpoint
+    }
 
 
 def _base_result(
@@ -4203,6 +4102,15 @@ def evaluate_autonomy(
         admission_axes = admission_ledger(envelope, policy, grant_result)
         masked_admission_reasons = admission_ledger_codes(admission_axes)
 
+    # Every admission pause carries the same scope, grant and ledger evidence.
+    pause_admission = functools.partial(
+        paused,
+        mode,
+        envelope=envelope,
+        grant_result=grant_result,
+        co_occurring=masked_admission_reasons,
+    )
+
     # The one carve-out from the always-hard content-sensitivity class: a
     # complete profile declaring reply-only work with every other
     # side-effect flag false. For that shape the category records — every
@@ -4220,13 +4128,8 @@ def evaluate_autonomy(
 
     matched = first_match(DESTRUCTIVE_PATTERNS, body)
     if matched:
-        return paused(
-            mode,
-            ["hard_stop_destructive_command"],
-            envelope=envelope,
-            grant_result=grant_result,
-            matched_pattern=matched,
-            co_occurring=masked_admission_reasons,
+        return pause_admission(
+            ["hard_stop_destructive_command"], matched_pattern=matched
         )
 
     external_policy = str(policy["thresholds"]["external_side_effects"])
@@ -4261,13 +4164,8 @@ def evaluate_autonomy(
             demote_labels=demote_labels,
         )
         if matched:
-            return paused(
-                mode,
-                ["hard_stop_external_side_effect"],
-                envelope=envelope,
-                grant_result=grant_result,
-                matched_pattern=matched,
-                co_occurring=masked_admission_reasons,
+            return pause_admission(
+                ["hard_stop_external_side_effect"], matched_pattern=matched
             )
 
     git_push_or_deploy_policy = str(policy["thresholds"]["git_push_or_deploy"])
@@ -4281,37 +4179,20 @@ def evaluate_autonomy(
             declared_labels=_declared_capability_labels(profile, envelope),
         )
     if matched:
-        return paused(
-            mode,
-            ["hard_stop_external_side_effect"],
-            envelope=envelope,
-            grant_result=grant_result,
-            matched_pattern=matched,
-            co_occurring=masked_admission_reasons,
+        return pause_admission(
+            ["hard_stop_external_side_effect"], matched_pattern=matched
         )
 
     matched = _first_sensitive_match(gate3_body, logged_notes, profile, envelope)
     if matched:
-        return paused(
-            mode,
-            ["hard_stop_sensitive_scope"],
-            envelope=envelope,
-            grant_result=grant_result,
-            matched_pattern=matched,
-            co_occurring=masked_admission_reasons,
-        )
+        return pause_admission(["hard_stop_sensitive_scope"], matched_pattern=matched)
 
     matched = first_match(CONTENT_SENSITIVITY_PATTERNS, body)
     if matched and not content_reply_only:
         # Fence and negation never demote this class; only the declared
         # reply-only shape (recorded above) does.
-        return paused(
-            mode,
-            ["hard_stop_content_sensitivity"],
-            envelope=envelope,
-            grant_result=grant_result,
-            matched_pattern=matched,
-            co_occurring=masked_admission_reasons,
+        return pause_admission(
+            ["hard_stop_content_sensitivity"], matched_pattern=matched
         )
 
     matched = _first_contextual_non_demotable_match(
@@ -4321,14 +4202,7 @@ def evaluate_autonomy(
         contextual_labels=frozenset({"public repo"}),
     )
     if matched:
-        return paused(
-            mode,
-            ["hard_stop_sensitive_scope"],
-            envelope=envelope,
-            grant_result=grant_result,
-            matched_pattern=matched,
-            co_occurring=masked_admission_reasons,
-        )
+        return pause_admission(["hard_stop_sensitive_scope"], matched_pattern=matched)
 
     matched = _first_effective_match(
         AMBIGUOUS_SCOPE_PATTERNS,
@@ -4336,14 +4210,7 @@ def evaluate_autonomy(
         logged_notes,
     )
     if matched:
-        return paused(
-            mode,
-            ["file_scope_ambiguous"],
-            envelope=envelope,
-            grant_result=grant_result,
-            matched_pattern=matched,
-            co_occurring=masked_admission_reasons,
-        )
+        return pause_admission(["file_scope_ambiguous"], matched_pattern=matched)
 
     if envelope is not None:
         # Gate-2 admission verdict, read off the ledger in the pinned
@@ -4351,38 +4218,24 @@ def evaluate_autonomy(
         # every other axis that held is already in the ledger and lands in
         # `co_occurring_reason_codes`.
         if admission_axes["declaration"]:
-            return paused(
-                mode,
+            return pause_admission(
                 ["declaration_error"],
-                envelope=envelope,
-                grant_result=grant_result,
                 breached=[
                     entry["field"] for entry in admission_axes["declaration_errors"]
                 ],
-                co_occurring=masked_admission_reasons,
             )
 
         if "continuation_grant_scope_exceeded" in admission_axes["continuation_grant"]:
-            return paused(
-                mode,
+            return pause_admission(
                 ["continuation_grant_scope_exceeded"],
-                envelope=envelope,
-                grant_result=grant_result,
                 breached=continuation_scope_breaches(envelope, grant_result),
-                co_occurring=masked_admission_reasons,
             )
 
         if admission_axes["declared_risk"]:
             # Declared-risk-flag pauses are admission pauses, not lexical
             # hard stops: the cause is already named by the per-knob reason
             # codes.
-            return paused(
-                mode,
-                list(admission_axes["declared_risk"]),
-                envelope=envelope,
-                grant_result=grant_result,
-                co_occurring=masked_admission_reasons,
-            )
+            return pause_admission(list(admission_axes["declared_risk"]))
 
         reasons = [
             *admission_axes["continuation_grant"],
@@ -4390,13 +4243,7 @@ def evaluate_autonomy(
             *admission_axes["side_effects"],
         ]
         if reasons:
-            return paused(
-                mode,
-                reasons,
-                envelope=envelope,
-                grant_result=grant_result,
-                co_occurring=masked_admission_reasons,
-            )
+            return pause_admission(reasons)
 
     checkpoint = evaluate_threshold_checkpoint(
         envelope, grant_result, actuals, policy=policy

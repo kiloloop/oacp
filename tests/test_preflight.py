@@ -356,21 +356,13 @@ class TestMemoryBoundary(unittest.TestCase):
 
 
 class TestRunPreflight(unittest.TestCase):
-    def test_full_mode_runs_make_test(self) -> None:
+    def _make_test_calls(self, *, full: bool) -> List[List[str]]:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
-            _write(
-                repo / "Makefile",
-                """\
-.PHONY: test preflight
-
-test:
-\t@echo ok
-
-preflight:
-\t@echo ok
-""",
-            )
+            makefile = ".PHONY: preflight\npreflight:\n\t@echo ok\n"
+            if full:
+                makefile += ".PHONY: test\ntest:\n\t@echo ok\n"
+            _write(repo / "Makefile", makefile)
             _write(repo / "templates" / "sample.yaml", "id: 1\n")
             _write(repo / "docs" / "protocol" / "sample.yaml", "name: proto\n")
             _write(repo / "scripts" / "a.py", "print('ok')\n")
@@ -389,20 +381,15 @@ preflight:
                 calls.append(list(command))
                 if list(command) == ["git", "ls-files"]:
                     return 0, "\n".join(
-                        [
-                            "Makefile",
-                            "templates/sample.yaml",
-                            "docs/protocol/sample.yaml",
-                            "scripts/a.py",
-                            "scripts/a.sh",
-                        ]
+                        str(path.relative_to(repo))
+                        for path in repo.rglob("*") if path.is_file()
                     )
                 return 0, ""
 
             with mock.patch("preflight.shutil.which", return_value="/usr/bin/tool"):
                 results = run_preflight(
                     repo,
-                    full=True,
+                    full=full,
                     runner=runner,
                     yaml_loader=lambda _text: {},
                 )
@@ -410,58 +397,13 @@ preflight:
             self.assertTrue(all(item.passed for item in results))
             self.assertIn(["ruff", "check", "scripts/a.py"], calls)
             self.assertIn(["shellcheck", "scripts/a.sh"], calls)
-            self.assertIn(["make", "test", "ARGS="], calls)
+            return [call for call in calls if call[:2] == ["make", "test"]]
+
+    def test_full_mode_runs_make_test(self) -> None:
+        self.assertEqual(self._make_test_calls(full=True), [["make", "test", "ARGS="]])
 
     def test_fast_mode_skips_make_test(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td)
-            _write(
-                repo / "Makefile",
-                """\
-.PHONY: preflight
-
-preflight:
-\t@echo ok
-""",
-            )
-            _write(repo / "templates" / "sample.yaml", "id: 1\n")
-            _write(repo / "docs" / "protocol" / "sample.yaml", "name: proto\n")
-            _write(repo / "scripts" / "a.py", "print('ok')\n")
-            _write(repo / "scripts" / "a.sh", "#!/usr/bin/env bash\necho ok\n")
-            _write_force_include(
-                repo,
-                [
-                    '"scripts/a.py" = "oacp/_scripts/a.py"',
-                    '"scripts/a.sh" = "oacp/_scripts/a.sh"',
-                ],
-            )
-
-            calls: List[List[str]] = []
-
-            def runner(command: Sequence[str], _cwd: Path):
-                calls.append(list(command))
-                if list(command) == ["git", "ls-files"]:
-                    return 0, "\n".join(
-                        [
-                            "Makefile",
-                            "templates/sample.yaml",
-                            "docs/protocol/sample.yaml",
-                            "scripts/a.py",
-                            "scripts/a.sh",
-                        ]
-                    )
-                return 0, ""
-
-            with mock.patch("preflight.shutil.which", return_value="/usr/bin/tool"):
-                results = run_preflight(
-                    repo,
-                    full=False,
-                    runner=runner,
-                    yaml_loader=lambda _text: {},
-                )
-
-            self.assertTrue(all(item.passed for item in results))
-            self.assertNotIn(["make", "test"], calls)
+        self.assertEqual(self._make_test_calls(full=False), [])
 
 
 if __name__ == "__main__":

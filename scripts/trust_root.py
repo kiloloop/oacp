@@ -35,7 +35,7 @@ import json
 import os
 import sys
 import tempfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
@@ -266,7 +266,9 @@ def load_public_stub(stub_path: Path) -> Dict[str, Any]:
 # Canonical writers (atomic, whole-file re-emit)
 # ---------------------------------------------------------------------------
 
-def _atomic_write_text(path: Path, content: str) -> None:
+def _write_trust_file(path: Path, content: str | bytes) -> None:
+    """Write the catalog as UTF-8 text and signed pins as their exact bytes."""
+    text = isinstance(content, str)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -274,16 +276,14 @@ def _atomic_write_text(path: Path, content: str) -> None:
     )
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w" if text else "wb", encoding="utf-8" if text else None) as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
     except Exception:
-        try:
+        with suppress(OSError):
             tmp_path.unlink()
-        except OSError:
-            pass
         raise
 
 
@@ -325,7 +325,7 @@ def _render_trust_file(
 
 
 def write_catalog(catalog_path: Path, entries: Dict[str, Dict[str, Any]]) -> None:
-    _atomic_write_text(
+    _write_trust_file(
         catalog_path, _render_trust_file(entries, list_key="entries", with_status=False)
     )
 
@@ -357,6 +357,7 @@ def _read_pins_authorized(
     """The policy-checked pins and the file's bytes (None: no file yet)."""
     pins_path = Path(pins_path)
     if not pins_path.is_file():
+        _require_never_enrolled(pins_path, project_dir, receiver)
         return {}, None
     target = _resolve_pins_policy_target(project_dir, receiver)
     if target is None:
@@ -377,6 +378,30 @@ def _read_pins_authorized(
     except policy_signing.PolicyAuthError as exc:
         raise TrustRootError(str(exc)) from exc
     return parse_allowed_signers(loaded, pins_path), raw
+
+
+def _require_never_enrolled(
+    pins_path: Path, project_dir: Optional[Path], receiver: Optional[str]
+) -> None:
+    """Refuse a pins file that is gone although it is enrolled for signing.
+
+    It took its revocations with it, so it does not count as an empty one.
+    """
+    target = _resolve_pins_policy_target(project_dir, receiver)
+    if target is None:
+        return
+    import policy_signing
+
+    try:
+        policy_signing.require_absence_authorized(
+            pins_path,
+            target["home"],
+            receiver=receiver,
+            kind=policy_signing.POLICY_KIND_ALLOWED_SIGNERS,
+            project=target["context"]["project"],
+        )
+    except policy_signing.PolicyAuthError as exc:
+        raise TrustRootError(str(exc)) from exc
 
 
 def _resolve_pins_policy_target(
@@ -467,7 +492,7 @@ def write_pins(
     project_dir: Optional[Path] = None,
     receiver: Optional[str] = None,
 ) -> None:
-    _atomic_write_bytes(
+    _write_trust_file(
         pins_path,
         prepare_pins_content(pins, project_dir=project_dir, receiver=receiver),
     )
@@ -556,27 +581,6 @@ def _commit_pins(pins_path: Path, content: bytes, expected: Optional[bytes]) -> 
         raise TrustRootError(f"cannot write pin file {pins_path}: {exc}") from exc
 
 
-def _atomic_write_bytes(path: Path, content: bytes) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-        raise
-
-
 # ---------------------------------------------------------------------------
 # Import
 # ---------------------------------------------------------------------------
@@ -643,6 +647,48 @@ def _merge_reserved_columns(
     return changed
 
 
+def _record_entry(catalog: Dict[str, Dict[str, Any]], entry: Dict[str, Any]) -> str:
+    """Record *entry* in the loaded *catalog*: ``added``, ``updated`` or ``unchanged``."""
+    kid = entry["kid"]
+    existing = catalog.get(kid)
+    if existing is None:
+        catalog[kid] = {key: entry[key] for key in
+                        ("agent", "domain", "instance", "jwk", "created_at_utc")}
+        return "added"
+    if not _entries_equal(existing, entry):
+        raise TrustImportError(
+            f"catalog already records kid {kid!r} with different identity — "
+            "refusing to replace; remove the entry manually if it is wrong"
+        )
+    return "updated" if _merge_reserved_columns(existing, entry) else "unchanged"
+
+
+def _pin_entry(pins: Dict[str, Dict[str, Any]], entry: Dict[str, Any], pins_path: Path) -> str:
+    """Pin *entry* in the loaded *pins*: ``added``, ``updated`` or ``unchanged``."""
+    kid = entry["kid"]
+    current = pins.get(kid)
+    if current is None:
+        pins[kid] = {
+            "agent": entry["agent"],
+            "domain": entry["domain"],
+            "instance": entry["instance"],
+            "jwk": entry["jwk"],
+            "status": PIN_STATUS_ACTIVE,
+        }
+        return "added"
+    if current.get("status") == PIN_STATUS_REVOKED:
+        raise TrustImportError(
+            f"kid {kid!r} is revoked in {pins_path} — import never reactivates "
+            "a revoked pin; remove the entry manually to re-trust"
+        )
+    if not _entries_equal(current, entry):
+        raise TrustImportError(
+            f"pins already carry kid {kid!r} with different identity — "
+            "refusing to replace; remove the entry manually if it is wrong"
+        )
+    return "updated" if _merge_reserved_columns(current, entry) else "unchanged"
+
+
 def _plan_pin(
     pins_path: Path, entry: Dict[str, Any], *, project_dir: Path, receiver: str
 ) -> Tuple[str, Dict[str, Dict[str, Any]], Optional[bytes]]:
@@ -654,29 +700,7 @@ def _plan_pin(
     pins, raw = _read_pins_authorized(
         pins_path, project_dir=project_dir, receiver=receiver
     )
-    kid = entry["kid"]
-    current = pins.get(kid)
-    if current is None:
-        pins[kid] = {
-            "agent": entry["agent"],
-            "domain": entry["domain"],
-            "instance": entry["instance"],
-            "jwk": entry["jwk"],
-            "status": PIN_STATUS_ACTIVE,
-        }
-        return "added", pins, raw
-    if current.get("status") == PIN_STATUS_REVOKED:
-        raise TrustImportError(
-            f"kid {kid!r} is revoked in {pins_path} — import never reactivates "
-            "a revoked pin; remove the entry manually to re-trust"
-        )
-    if not _entries_equal(current, entry):
-        raise TrustImportError(
-            f"pins already carry kid {kid!r} with different identity — "
-            "refusing to replace; remove the entry manually if it is wrong"
-        )
-    changed = _merge_reserved_columns(current, entry)
-    return ("updated" if changed else "unchanged"), pins, raw
+    return _pin_entry(pins, entry, pins_path), pins, raw
 
 
 def import_public_stub(
@@ -685,6 +709,7 @@ def import_public_stub(
     *,
     receiver: Optional[str] = None,
     catalog_only: bool = False,
+    unless_revoked_by: Iterable[str] = (),
 ) -> Dict[str, Any]:
     """Import a public stub into the project catalog and a receiver's pins.
 
@@ -705,6 +730,11 @@ def import_public_stub(
     pin step then refuses (same-kid conflict, revoked pin), the identity
     stays recorded. That is the intended asymmetry — recording an identity
     is always safe, granting authority is what gets refused.
+
+    When a receiver named in ``unless_revoked_by`` revoked the kid, nothing is
+    pinned and the report says ``revoked``, with their names in
+    ``revoked_by``. They are read under the lock that `revoke_pin` holds, so
+    a revocation that came first always counts.
     """
     if not catalog_only and not receiver:
         raise TrustImportError("receiver is required unless importing catalog-only")
@@ -726,27 +756,26 @@ def import_public_stub(
     catalog_path.parent.mkdir(parents=True, exist_ok=True)
     with locked_audit(catalog_path):
         catalog = load_catalog(catalog_path)
-        existing = catalog.get(kid)
-        if existing is None:
-            catalog[kid] = {key: entry[key] for key in
-                            ("agent", "domain", "instance", "jwk", "created_at_utc")}
+        report["catalog"] = _record_entry(catalog, entry)
+        if report["catalog"] != "unchanged":
             write_catalog(catalog_path, catalog)
-            report["catalog"] = "added"
-        elif _entries_equal(existing, entry):
-            if _merge_reserved_columns(existing, entry):
-                write_catalog(catalog_path, catalog)
-                report["catalog"] = "updated"
-            else:
-                report["catalog"] = "unchanged"
-        else:
-            raise TrustImportError(
-                f"catalog already records kid {kid!r} with different identity — "
-                "refusing to replace; remove the entry manually if it is wrong"
-            )
         report["catalog_path"] = str(catalog_path)
 
         if catalog_only:
             return report
+
+        revoked_by = revoking_receivers(
+            {
+                name: _load_pins_authorized(
+                    _receiver_pins_path(project_dir, name),
+                    project_dir=project_dir, receiver=name,
+                )
+                for name in unless_revoked_by
+            },
+            kid,
+        )
+        if revoked_by:
+            return dict(report, pins="revoked", revoked_by=revoked_by)
 
         # The first look is without the lock: a pin that is there already
         # needs no write, and the folder may not be writable.
@@ -780,11 +809,16 @@ def _agents_with_pins(project_dir: Path) -> List[str]:
     agents_root = Path(project_dir) / "agents"
     if not agents_root.is_dir():
         return []
-    return sorted(
-        entry.name
-        for entry in agents_root.iterdir()
-        if is_agent_dir(entry) and (entry / ALLOWED_SIGNERS_RELPATH).is_file()
-    )
+    names = []
+    for entry in sorted(agents_root.iterdir()):
+        if not is_agent_dir(entry):
+            continue
+        pins_path = entry / ALLOWED_SIGNERS_RELPATH
+        if pins_path.is_file():
+            names.append(entry.name)
+        else:
+            _require_never_enrolled(pins_path, project_dir, entry.name)
+    return names
 
 
 def revoke_pin(
@@ -914,6 +948,14 @@ def revoke_pin(
 # ---------------------------------------------------------------------------
 
 
+def revoking_receivers(pins: Dict[str, Dict[str, Dict[str, Any]]], kid: str) -> List[str]:
+    """The receivers whose own pins (*pins* is ``receiver -> pins``) revoke *kid*."""
+    return sorted(
+        name for name, own in pins.items()
+        if own.get(kid, {}).get("status") == PIN_STATUS_REVOKED
+    )
+
+
 def receiver_pin_gaps(
     catalog: Dict[str, Dict[str, Any]],
     pins: Dict[str, Dict[str, Any]],
@@ -991,17 +1033,18 @@ def drift_report(project_dir: Path) -> List[Dict[str, str]]:
         if not is_agent_dir(agent_dir):
             continue
         pins_path = agent_dir / ALLOWED_SIGNERS_RELPATH
-        if not pins_path.is_file():
-            continue
         agent = agent_dir.name
         try:
-            loaded_pins[agent] = _load_pins_authorized(
+            pins, raw = _read_pins_authorized(
                 pins_path, project_dir=project_dir, receiver=agent
             )
         except TrustRootError as exc:
             findings.append(
                 _drift(DRIFT_ERROR, "pins-unreadable", f"{agent}: {exc}")
             )
+            continue
+        if raw is not None:
+            loaded_pins[agent] = pins
 
     for agent in sorted(loaded_pins):
         pins = loaded_pins[agent]
@@ -1057,6 +1100,9 @@ def drift_report(project_dir: Path) -> List[Dict[str, str]]:
                 else " (inbox traffic present)" if has_traffic
                 else ""
             )
+            revoked_by = revoking_receivers(loaded_pins, kid)
+            if revoked_by:  # left out on purpose: never advise pinning it
+                severity, signal = DRIFT_OK, f" ({', '.join(revoked_by)} revoked it)"
             findings.append(
                 _drift(
                     severity,
@@ -1124,15 +1170,10 @@ def _inbox_has_traffic_from(inbox_dir: Path, agent: Optional[str]) -> bool:
 
 
 def has_trust_root(project_dir: Path) -> bool:
-    """True when the project has any trust file to check."""
-    project_dir = Path(project_dir)
-    if (project_dir / CATALOG_RELPATH).is_file():
+    """True when the project has any trust file to check, or has lost an enrolled one."""
+    if (Path(project_dir) / CATALOG_RELPATH).is_file():
         return True
-    agents_dir = project_dir / "agents"
-    if not agents_dir.is_dir():
-        return False
-    return any(
-        (agent_dir / ALLOWED_SIGNERS_RELPATH).is_file()
-        for agent_dir in agents_dir.iterdir()
-        if is_agent_dir(agent_dir)
-    )
+    try:
+        return bool(_agents_with_pins(project_dir))
+    except TrustRootError:
+        return True  # `drift_report` says which file

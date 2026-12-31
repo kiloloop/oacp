@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
 import datetime as dt
 import io
 import json
@@ -20,33 +21,21 @@ from oacp_inbox import list_inbox, main, render_report  # noqa: E402
 
 
 def _write_message(
-    root: Path,
-    project: str,
-    agent: str,
-    filename: str,
-    *,
-    sender: str,
-    msg_type: str,
-    priority: str,
-    subject: str,
-    created_at_utc: str,
+    root: Path, *, filename="20260319120000_codex_task_request.yaml",
+    msg_type="task_request", priority="P1", subject="Implement feature",
 ) -> None:
-    inbox_dir = root / "projects" / project / "agents" / agent / "inbox"
-    inbox_dir.mkdir(parents=True, exist_ok=True)
-    (inbox_dir / filename).write_text(
-        "\n".join(
-            [
-                'id: "msg-1"',
-                f'from: "{sender}"',
-                f'to: "{agent}"',
-                f'type: "{msg_type}"',
-                f'priority: "{priority}"',
-                f'created_at_utc: "{created_at_utc}"',
-                f'subject: "{subject}"',
-                'body: "Body"',
-                "",
-            ]
-        ),
+    # Realistic inbox path and message with synthetic data.
+    inbox = root / "projects" / "demo" / "agents" / "claude" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    (inbox / filename).write_text(
+        'id: "msg-1"\n'
+        'from: "codex"\n'
+        'to: "claude"\n'
+        f'type: "{msg_type}"\n'
+        f'priority: "{priority}"\n'
+        'created_at_utc: "2026-03-19T12:00:00Z"\n'
+        f'subject: "{subject}"\n'
+        'body: "Body"\n',
         encoding="utf-8",
     )
 
@@ -55,17 +44,7 @@ class TestListInbox(unittest.TestCase):
     def test_lists_single_agent_inbox(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            _write_message(
-                root,
-                "demo",
-                "claude",
-                "20260319120000_codex_task_request.yaml",
-                sender="codex",
-                msg_type="task_request",
-                priority="P1",
-                subject="Implement feature",
-                created_at_utc="2026-03-19T12:00:00Z",
-            )
+            _write_message(root)
             report = list_inbox(
                 "demo",
                 agent="claude",
@@ -81,17 +60,7 @@ class TestListInbox(unittest.TestCase):
     def test_lists_all_agents(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            _write_message(
-                root,
-                "demo",
-                "claude",
-                "20260319120000_codex_task_request.yaml",
-                sender="codex",
-                msg_type="task_request",
-                priority="P1",
-                subject="One",
-                created_at_utc="2026-03-19T12:00:00Z",
-            )
+            _write_message(root, subject="One")
             (root / "projects" / "demo" / "agents" / "codex" / "inbox").mkdir(parents=True)
             report = list_inbox("demo", list_all=True, oacp_dir=root)
         self.assertEqual([agent["agent"] for agent in report["agents"]], ["claude", "codex"])
@@ -126,14 +95,10 @@ class TestListInbox(unittest.TestCase):
             for name in ("a.yaml", "b.yaml"):
                 _write_message(
                     root,
-                    "demo",
-                    "claude",
-                    name,
-                    sender="codex",
+                    filename=name,
                     msg_type="notification",
                     priority="P2",
                     subject=name,
-                    created_at_utc="2026-03-19T12:00:00Z",
                 )
 
             def listed_then_archived(inbox_dir: Path) -> list:
@@ -167,33 +132,17 @@ class TestListInbox(unittest.TestCase):
 
 class TestMainCli(unittest.TestCase):
     def _run_main(self, args):
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-        sys.stdout = io.StringIO()
-        sys.stderr = io.StringIO()
-        try:
+        with (
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()) as err,
+        ):
             code = main(args)
-            stdout = sys.stdout.getvalue()
-            stderr = sys.stderr.getvalue()
-        finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
-        return code, stdout, stderr
+        return code, out.getvalue(), err.getvalue()
 
     def test_json_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            _write_message(
-                root,
-                "demo",
-                "claude",
-                "20260319120000_codex_task_request.yaml",
-                sender="codex",
-                msg_type="task_request",
-                priority="P1",
-                subject="Implement feature",
-                created_at_utc="2026-03-19T12:00:00Z",
-            )
+            _write_message(root)
             code, stdout, stderr = self._run_main(
                 ["demo", "--agent", "claude", "--oacp-dir", tmpdir, "--json"]
             )
@@ -209,17 +158,7 @@ class TestMainCli(unittest.TestCase):
             root = home / "oacp-tilde-test"
             home.mkdir()
             cwd.mkdir()
-            _write_message(
-                root,
-                "demo",
-                "claude",
-                "20260319120000_codex_task_request.yaml",
-                sender="codex",
-                msg_type="task_request",
-                priority="P1",
-                subject="Implement feature",
-                created_at_utc="2026-03-19T12:00:00Z",
-            )
+            _write_message(root)
             old_cwd = Path.cwd()
             try:
                 os.chdir(cwd)

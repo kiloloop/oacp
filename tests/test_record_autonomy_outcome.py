@@ -449,18 +449,6 @@ def test_decision_before_checkpoint_pause_refused() -> None:
         )
 
 
-def test_record_accepts_checkpoint_paused_audit() -> None:
-    updated = record_human_outcome(
-        _checkpoint_audit(),
-        decision="approved",
-        decided_at_utc="2026-07-17T01:44:24Z",
-        actor="alice",
-    )
-    outcome = updated["result"]["human_outcome"]
-    assert outcome["recorded"] is True
-    assert outcome["actor"] == "alice"
-
-
 def test_record_still_refuses_unbreached_auto_accept() -> None:
     audit = _checkpoint_audit()
     audit["result"]["threshold_checkpoint"]["breached"] = False
@@ -535,39 +523,17 @@ def test_pre_enum_paused_record_falls_back_to_reason_codes() -> None:
     assert is_checkpoint_paused(audit) is True
 
 
-def test_current_schema_paused_record_missing_kind_refused() -> None:
-    # A schema-v2 paused record without a pinned kind is malformed, not
-    # legacy — it must not silently take the reason-code fallback.
+@pytest.mark.parametrize("decision", ["paused", "auto_accepted"])
+@pytest.mark.parametrize("kind", [None, "hard_stop"], ids=["missing", "unknown"])
+def test_current_schema_requires_known_completion_kind(decision, kind) -> None:
     audit = _checkpoint_audit()
-    audit["decision"] = "paused"
-    audit["reason_codes"] = ["declaration_error"]
-    del audit["result"]["completion_kind"]
-    with pytest.raises(ValueError, match="completion_kind"):
-        is_checkpoint_paused(audit)
-
-
-def test_current_schema_paused_record_unknown_kind_refused() -> None:
-    audit = _checkpoint_audit()
-    audit["decision"] = "paused"
-    audit["reason_codes"] = ["declaration_error"]
-    audit["result"]["completion_kind"] = "hard_stop"
-    with pytest.raises(ValueError, match="completion_kind"):
-        is_checkpoint_paused(audit)
-
-
-def test_current_schema_auto_accepted_missing_kind_refused() -> None:
-    # The in-place auto-accepted checkpoint shape is not exempt from the
-    # completion_kind requirement — a breached checkpoint result without
-    # the enum is malformed, not classifiable by decision alone.
-    audit = _checkpoint_audit()
-    del audit["result"]["completion_kind"]
-    with pytest.raises(ValueError, match="completion_kind"):
-        is_checkpoint_paused(audit)
-
-
-def test_current_schema_auto_accepted_unknown_kind_refused() -> None:
-    audit = _checkpoint_audit()
-    audit["result"]["completion_kind"] = "hard_stop"
+    audit["decision"] = decision
+    if decision == "paused":
+        audit["reason_codes"] = ["declaration_error"]
+    if kind is None:
+        del audit["result"]["completion_kind"]
+    else:
+        audit["result"]["completion_kind"] = kind
     with pytest.raises(ValueError, match="completion_kind"):
         is_checkpoint_paused(audit)
 
@@ -598,47 +564,24 @@ def test_actor_with_whitespace_refused() -> None:
         )
 
 
-def test_cli_warns_on_anonymous_actor(
-    tmp_path: Path, capsys: pytest.CaptureFixture
-) -> None:
+@pytest.mark.parametrize("actor", [None, "alice"])
+def test_cli_warns_only_on_anonymous_actor(tmp_path: Path, capsys, actor) -> None:
     audit_path = tmp_path / "audit.yaml"
-    audit_path.write_text(
-        yaml.safe_dump(_audit(), sort_keys=False),
-        encoding="utf-8",
-    )
-    code = main([
+    audit_path.write_text(yaml.safe_dump(_audit(), sort_keys=False), encoding="utf-8")
+    args = [
         str(audit_path),
         "--decision",
         "approved",
         "--decided-at",
         "2026-07-11T01:02:05Z",
-    ])
-    assert code == 0
-    assert "anonymous default" in capsys.readouterr().err
-
-
-def test_cli_stable_actor_does_not_warn(
-    tmp_path: Path, capsys: pytest.CaptureFixture
-) -> None:
-    audit_path = tmp_path / "audit.yaml"
-    audit_path.write_text(
-        yaml.safe_dump(_audit(), sort_keys=False),
-        encoding="utf-8",
-    )
-    code = main([
-        str(audit_path),
-        "--decision",
-        "approved",
-        "--decided-at",
-        "2026-07-11T01:02:05Z",
-        "--actor",
-        "alice",
-    ])
-    assert code == 0
-    captured = capsys.readouterr()
-    assert "anonymous default" not in captured.err
-    updated = yaml.safe_load(audit_path.read_text(encoding="utf-8"))
-    assert updated["result"]["human_outcome"]["actor"] == "alice"
+    ]
+    if actor is not None:
+        args.extend(["--actor", actor])
+    assert main(args) == 0
+    assert ("anonymous default" in capsys.readouterr().err) == (actor is None)
+    if actor is not None:
+        updated = yaml.safe_load(audit_path.read_text(encoding="utf-8"))
+        assert updated["result"]["human_outcome"]["actor"] == actor
 
 
 def test_cli_atomically_updates_audit(tmp_path: Path) -> None:
@@ -804,9 +747,11 @@ def _cleared_admission_checkpoint_audit() -> Dict[str, Any]:
     }
 
 
-def test_checkpoint_clear_routes_to_reauthorization() -> None:
+def test_checkpoint_clear_preserves_admission_and_records_reauthorization() -> None:
+    audit = _cleared_admission_checkpoint_audit()
+    before = copy.deepcopy(audit["result"]["human_outcome"])
     updated = record_human_outcome(
-        _cleared_admission_checkpoint_audit(),
+        audit,
         decision="approved",
         decided_at_utc="2026-08-01T02:24:00Z",
         actor="alice",
@@ -824,18 +769,6 @@ def test_checkpoint_clear_routes_to_reauthorization() -> None:
     assert reauth["cleared_paused_at_utc"] == "2026-08-01T02:24:00Z"
     checkpoint = updated["result"]["threshold_checkpoint"]
     assert checkpoint["action"] == "resumed_after_reauthorization"
-
-
-def test_checkpoint_clear_preserves_admission_outcome_and_grant() -> None:
-    audit = _cleared_admission_checkpoint_audit()
-    before = dict(audit["result"]["human_outcome"])
-
-    updated = record_human_outcome(
-        audit,
-        decision="approved",
-        decided_at_utc="2026-08-01T02:24:00Z",
-        actor="alice",
-    )
 
     outcome = updated["result"]["human_outcome"]
     assert outcome == before
@@ -894,45 +827,23 @@ def test_checkpoint_clear_declined_records_declined_disposition() -> None:
     assert updated["result"]["human_outcome"]["decision"] == "approved"
 
 
-def test_checkpoint_clear_refuses_replace() -> None:
-    with pytest.raises(ValueError, match="checkpoint clear"):
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"replace": True}, "checkpoint clear"),
+        ({"decision": "modified"}, "scope-less"),
+        ({"grant_decision": "approved"}, "admission-time machinery"),
+        ({"decided_at_utc": "2026-08-01T02:20:00Z"}, "precede"),
+    ],
+    ids=["replace", "modified", "grant", "before-pause"],
+)
+def test_checkpoint_clear_refuses_invalid_outcome(
+    changes: Dict[str, Any], error: str
+) -> None:
+    args = {"decision": "approved", "decided_at_utc": "2026-08-01T02:24:00Z", **changes}
+    with pytest.raises(ValueError, match=error):
         record_human_outcome(
-            _cleared_admission_checkpoint_audit(),
-            replace=True,
-            decision="approved",
-            decided_at_utc="2026-08-01T02:24:00Z",
-            actor="alice",
-        )
-
-
-def test_checkpoint_clear_refuses_modified() -> None:
-    with pytest.raises(ValueError, match="scope-less"):
-        record_human_outcome(
-            _cleared_admission_checkpoint_audit(),
-            decision="modified",
-            decided_at_utc="2026-08-01T02:24:00Z",
-            actor="alice",
-        )
-
-
-def test_checkpoint_clear_refuses_grant_machinery() -> None:
-    with pytest.raises(ValueError, match="admission-time machinery"):
-        record_human_outcome(
-            _cleared_admission_checkpoint_audit(),
-            decision="approved",
-            grant_decision="approved",
-            decided_at_utc="2026-08-01T02:24:00Z",
-            actor="alice",
-        )
-
-
-def test_checkpoint_clear_before_pause_refused() -> None:
-    with pytest.raises(ValueError, match="precede"):
-        record_human_outcome(
-            _cleared_admission_checkpoint_audit(),
-            decision="approved",
-            decided_at_utc="2026-08-01T02:20:00Z",
-            actor="alice",
+            _cleared_admission_checkpoint_audit(), actor="alice", **args
         )
 
 
@@ -960,6 +871,7 @@ def test_checkpoint_without_prior_outcome_still_records_human_outcome() -> None:
     )
     outcome = updated["result"]["human_outcome"]
     assert outcome["recorded"] is True
+    assert outcome["actor"] == "alice"
     assert outcome["pause_reason_codes"] == ["threshold_checkpoint_breached"]
     reauth = updated["result"]["threshold_checkpoint"].get("reauthorization")
     assert reauth is None

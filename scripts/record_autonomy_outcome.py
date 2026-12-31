@@ -31,6 +31,7 @@ from autonomy_gate import (
     PINNED_COMPLETION_KINDS,
     _arbitrate_reauthorization,
     _default_reauthorization_block,
+    load_yaml_file as _load_mapping,
     normalize_continuation_scope,
 )
 
@@ -102,13 +103,6 @@ def is_checkpoint_paused(audit: Dict[str, Any]) -> bool:
         return kind == "checkpoint_paused"
     reasons = set(audit.get("reason_codes") or [])
     return bool(reasons & CHECKPOINT_REASON_CODES)
-
-
-def _load_mapping(path: Path) -> Dict[str, Any]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} must contain a YAML mapping")
-    return data
 
 
 def _parse_utc(value: str, field: str) -> dt.datetime:
@@ -204,21 +198,13 @@ def build_human_outcome(
             "audit contains a grant request; record an explicit --grant-decision"
         )
     normalized_granted_scope: Optional[Dict[str, Any]] = None
-    if grant_decision == "approved":
-        candidate_scope = granted_scope if granted_scope is not None else requested_scope
-        normalized_granted_scope, error = normalize_continuation_scope(
-            candidate_scope
-        )
-        if error:
-            raise ValueError(f"approved grant requires a valid scope: {error}")
-    elif grant_decision == "modified":
-        if granted_scope is None:
+    if grant_decision in {"approved", "modified"}:
+        if grant_decision == "modified" and granted_scope is None:
             raise ValueError("modified grant requires --grant-scope-file")
-        normalized_granted_scope, error = normalize_continuation_scope(
-            granted_scope
-        )
+        candidate_scope = granted_scope if granted_scope is not None else requested_scope
+        normalized_granted_scope, error = normalize_continuation_scope(candidate_scope)
         if error:
-            raise ValueError(f"modified grant requires a valid scope: {error}")
+            raise ValueError(f"{grant_decision} grant requires a valid scope: {error}")
     elif granted_scope is not None:
         raise ValueError(
             "granted scope is valid only for approved or modified grants"
@@ -252,23 +238,16 @@ def build_human_outcome(
     return outcome
 
 
-def _completion_evidence(audit: Dict[str, Any]) -> Optional[str]:
-    """Name the evidence closing this record, or None while it is live.
+def completion_field(result: Dict[str, Any]) -> Optional[str]:
+    """Which result field closes the record for both the recorder and finalizer.
 
-    Mirrors the finalizer's closed-record test: ``error``, ``superseded``
-    and ``cancelled`` close unconditionally, and otherwise the evidence is
-    the ``completed_at_utc`` stamp that only terminal finalization writes.
-    A ``done`` with no stamp is a pre-0.5.2 receipt that was never
-    finalized — still live, still open to exactly one finalization.
+    A legacy admission born done without a completion stamp is still open
+    to one finalization. Error, supersession and cancellation always close it.
     """
-    result = audit.get("result")
-    if not isinstance(result, dict):
-        return None
-    final_state = result.get("final_state")
-    if final_state in {"error", "superseded", "cancelled"}:
-        return f"final_state {final_state!r}"
+    if result.get("final_state") in {"error", "superseded", "cancelled"}:
+        return "final_state"
     if result.get("completed_at_utc"):
-        return f"completed_at_utc {result.get('completed_at_utc')!r}"
+        return "completed_at_utc"
     return None
 
 
@@ -409,10 +388,10 @@ def record_human_outcome(
     # can make — the checkpoint-clear route and the admission-outcome
     # route alike. The guard sits ahead of both branches so no routing
     # shape reaches a mutation of completed evidence.
-    evidence = _completion_evidence(updated)
+    evidence = completion_field(result)
     if evidence:
         raise ValueError(
-            f"audit record is closed ({evidence}); human outcomes and "
+            f"audit record is closed ({evidence} {result[evidence]!r}); human outcomes and "
             "checkpoint clears may mutate only a live paused record — a "
             "historical correction is a deliberate finalizer "
             "supersession, never a post-completion rewrite"

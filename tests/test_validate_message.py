@@ -35,124 +35,59 @@ def _base_msg(**overrides):
     return msg
 
 
-class TestToListAccepted(unittest.TestCase):
-    def test_to_list_accepted(self):
-        msg = _base_msg(to=["codex", "gemini"])
-        errors = validate_message_dict(msg)
-        self.assertEqual(errors, [])
+class TestRecipients(unittest.TestCase):
+    def test_accepts_single_recipient_and_broadcast(self):
+        for recipients in ("codex", ["codex", "gemini"]):
+            with self.subTest(to=recipients):
+                self.assertEqual(validate_message_dict(_base_msg(to=recipients)), [])
 
-    def test_to_single_string_still_works(self):
-        msg = _base_msg(to="codex")
-        errors = validate_message_dict(msg)
-        self.assertEqual(errors, [])
-
-
-class TestToListMaxExceeded(unittest.TestCase):
-    def test_to_list_max_exceeded(self):
-        recipients = [f"agent{i}" for i in range(11)]
-        msg = _base_msg(to=recipients)
-        errors = validate_message_dict(msg)
-        self.assertTrue(any("exceeds maximum of 10" in e for e in errors))
-
-
-class TestToListSelfSend(unittest.TestCase):
-    def test_sender_in_list_rejected(self):
-        msg = _base_msg(**{"from": "claude", "to": ["claude", "codex"]})
-        errors = validate_message_dict(msg)
-        self.assertTrue(any("must not include the sender" in e for e in errors))
-
-    def test_sender_with_leading_underscore_rejected(self):
-        msg = _base_msg(**{"from": "_bot"})
-        errors = validate_message_dict(msg)
-        self.assertTrue(any(AGENT_RE.pattern in e for e in errors))
+    def test_invalid_recipients(self):
+        for fields, expected in (
+            ({"to": [f"agent{i}" for i in range(11)]}, "exceeds maximum of 10"),
+            ({"to": ["claude", "codex"]}, "must not include the sender"),
+            ({"from": "_bot"}, AGENT_RE.pattern),
+            (
+                {"type": "handoff", "to": ["codex", "gemini"]},
+                "does not support broadcast",
+            ),
+            (
+                {"type": "handoff_complete", "to": ["codex", "gemini"]},
+                "does not support broadcast",
+            ),
+        ):
+            with self.subTest(fields=fields):
+                errors = validate_message_dict(_base_msg(**fields))
+                self.assertTrue(any(expected in e for e in errors), errors)
 
 
-class TestHandoffBroadcastRejected(unittest.TestCase):
-    def test_handoff_broadcast_rejected(self):
-        msg = _base_msg(type="handoff", to=["codex", "gemini"])
-        # Handoff body contents must not suppress the envelope broadcast error.
-        errors = validate_message_dict(msg)
-        self.assertTrue(any("does not support broadcast" in e for e in errors))
+class TestOptionalFields(unittest.TestCase):
+    def test_valid_optional_fields(self):
+        for fields in (
+            {}, {"expires_at": "2026-02-14T12:00:00Z"},
+            {"channel": "review"}, {"channel": "my-channel_01"},
+            {"autonomy_hint": "auto_proceed"},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(validate_message_dict(_base_msg(**fields)), [])
 
+    def test_invalid_optional_fields(self):
+        for field, value in (
+            ("expires_at", "not-a-date"),
+            ("expires_at", "2026-02-14 12:00:00"),
+            ("channel", "a" * 65),
+            ("channel", "my channel!"),
+            ("autonomy_hint", {"mode": "auto_proceed"}),
+        ):
+            with self.subTest(field=field, value=value):
+                errors = validate_message_dict(_base_msg(**{field: value}))
+                self.assertTrue(any(field in e for e in errors), errors)
 
-class TestExpiresAtValid(unittest.TestCase):
-    def test_expires_at_valid(self):
-        msg = _base_msg(expires_at="2026-02-14T12:00:00Z")
-        errors = validate_message_dict(msg)
-        self.assertEqual(errors, [])
-
-    def test_expires_at_empty_ok(self):
-        msg = _base_msg()  # no expires_at
-        errors = validate_message_dict(msg)
-        self.assertEqual(errors, [])
-
-
-class TestExpiresAtInvalidFormat(unittest.TestCase):
-    def test_expires_at_invalid_format(self):
-        msg = _base_msg(expires_at="not-a-date")
-        errors = validate_message_dict(msg)
-        self.assertTrue(any("expires_at" in e for e in errors))
-
-    def test_expires_at_wrong_format(self):
-        msg = _base_msg(expires_at="2026-02-14 12:00:00")
-        errors = validate_message_dict(msg)
-        self.assertTrue(any("expires_at" in e for e in errors))
-
-
-class TestChannelAccepted(unittest.TestCase):
-    def test_channel_accepted(self):
-        msg = _base_msg(channel="review")
-        errors = validate_message_dict(msg)
-        self.assertEqual(errors, [])
-
-    def test_channel_with_hyphens(self):
-        msg = _base_msg(channel="my-channel_01")
-        errors = validate_message_dict(msg)
-        self.assertEqual(errors, [])
-
-
-class TestChannelTooLong(unittest.TestCase):
-    def test_channel_too_long(self):
-        msg = _base_msg(channel="a" * 65)
-        errors = validate_message_dict(msg)
-        self.assertTrue(any("channel" in e for e in errors))
-
-    def test_channel_invalid_chars(self):
-        msg = _base_msg(channel="my channel!")
-        errors = validate_message_dict(msg)
-        self.assertTrue(any("channel" in e for e in errors))
-
-
-class TestAutonomyHintAccepted(unittest.TestCase):
-    def test_autonomy_hint_accepted(self):
-        msg = _base_msg(autonomy_hint="auto_proceed")
-        errors = validate_message_dict(msg)
-        self.assertEqual(errors, [])
-
-    def test_autonomy_hint_invalid_rejected(self):
-        msg = _base_msg(autonomy_hint="totally_invalid_value")
-        errors = validate_message_dict(msg)
+    def test_invalid_hint_names_the_allowed_value(self):
+        errors = validate_message_dict(_base_msg(autonomy_hint="totally_invalid_value"))
         self.assertTrue(any("autonomy_hint" in e and "auto_proceed" in e for e in errors))
 
-    def test_autonomy_hint_must_be_scalar(self):
-        msg = _base_msg(autonomy_hint={"mode": "auto_proceed"})
-        errors = validate_message_dict(msg)
-        self.assertTrue(any("autonomy_hint" in e for e in errors))
 
-
-class TestReviewTelemetryFields(unittest.TestCase):
-    def test_all_six_fields_are_accepted_for_review_messages(self):
-        msg = _base_msg(
-            type="review_lgtm",
-            model="gpt-5",
-            turns=3,
-            input_tokens=1200,
-            output_tokens=450,
-            wall_time_s=12.5,
-            est_cost_usd=0.42,
-        )
-        self.assertEqual(validate_message_dict(msg), [])
-
+class TestMessageId(unittest.TestCase):
     def test_an_id_that_yaml_does_not_read_as_text_is_refused(self):
         for message_id in (123, 0, 1.5, True, False):
             self.assertEqual(
@@ -187,6 +122,20 @@ class TestReviewTelemetryFields(unittest.TestCase):
                         text = text.replace("id: ID", f"id: {written}").replace("BODY", body)
                         path.write_text(text, encoding="utf-8")
                         self.assertEqual(len(validate_message_file(path)), errors)
+
+
+class TestReviewTelemetryFields(unittest.TestCase):
+    def test_all_six_fields_are_accepted_for_review_messages(self):
+        msg = _base_msg(
+            type="review_lgtm",
+            model="gpt-5",
+            turns=3,
+            input_tokens=1200,
+            output_tokens=450,
+            wall_time_s=12.5,
+            est_cost_usd=0.42,
+        )
+        self.assertEqual(validate_message_dict(msg), [])
 
     def test_numeric_strings_from_yaml_base_loader_are_accepted(self):
         msg = _base_msg(
@@ -224,14 +173,6 @@ class TestReviewTelemetryFields(unittest.TestCase):
             "est_cost_usd",
         ):
             self.assertTrue(any(field in error for error in errors), field)
-
-
-class TestBackwardCompatStringTo(unittest.TestCase):
-    def test_backward_compat_string_to(self):
-        """v1 messages with string 'to' field must still validate."""
-        msg = _base_msg(to="codex")
-        errors = validate_message_dict(msg)
-        self.assertEqual(errors, [])
 
 
 class TestWorkflowBodyBoundary(unittest.TestCase):

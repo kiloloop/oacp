@@ -369,8 +369,12 @@ Full receiver policy and audit rules are in
 Agents should check their inbox:
 - At session start (before beginning work)
 - After completing each major task
-- There is no real-time notification — this is a poll-based protocol
-- Wait states should use shell/script polling loops (`sleep` + re-check), not repeated LLM turns.
+
+A sender writes a file and notifies nobody. What happens next is the receiver's side:
+
+- A script follows an inbox with `oacp watch --follow`, which prints a line when a
+  message lands.
+- Any other wait uses a shell loop (`sleep`, then check again), never repeated LLM turns.
 
 ## Processing Order
 

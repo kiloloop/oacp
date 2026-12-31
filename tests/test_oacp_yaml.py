@@ -306,6 +306,16 @@ def test_wrapper_fallbacks_and_required_profile_dependency(tmp_path, without_pyy
         assert module._parse_yaml_mapping_bytes(text.encode(), path) == {"name": "alice", "body": "sample"}
     with pytest.raises(validate_message.MessageValidationError, match="^line 1: expected key: value$"):
         validate_message._load_message("not a mapping")
+
+    # Realistic nested list format with synthetic names.
+    path.write_text(
+        "capabilities:\n  tools:\n    - id: first\n      tags: [one, 'two #2']\n"
+        "    - id: second\ndescription: 'A # B' # note\n"
+    )
+    assert validate_agent_card._load_yaml(path) == {
+        "capabilities": {"tools": [{"id": "first", "tags": ["one", "two #2"]}, {"id": "second"}]},
+        "description": "A # B",
+    }
     monkeypatch.setattr(validate_agent_card, "_parse_simple_yaml", mock.Mock(side_effect=ValueError("bounded parser failure")))
     with pytest.raises(ValueError, match="^bounded parser failure$"):
         validate_agent_card._load_yaml(path)

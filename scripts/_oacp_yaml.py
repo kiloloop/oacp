@@ -114,6 +114,20 @@ def _weigh(node: Any, known: Dict[int, float], limit: int) -> float:
     return total
 
 
+def strip_inline_comment(value: str) -> str:
+    """Strip an unquoted comment for the simple, no-PyYAML parsers."""
+    quote = None
+    for index, char in enumerate(value):
+        if char == quote:
+            quote = None
+        elif quote is None:
+            if char == "#":
+                return value[:index].strip()
+            if char in ("'", '"'):
+                quote = char
+    return value.strip()
+
+
 def load_yaml_mapping(
     text: str,
     *,

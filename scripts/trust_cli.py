@@ -177,7 +177,6 @@ def _sign_targets(
     return reports, None
 
 
-_TOP_LEVEL_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:")
 _PIN_PATH_EXPANSION_RE = re.compile(r"[$`*?\[\]{}]")
 
 

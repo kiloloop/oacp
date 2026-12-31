@@ -158,10 +158,10 @@ def test_a_message_archived_during_the_scan_is_not_an_error(home, capsys, monkey
     _send(home, "20260102T030406Z_alice_notification.yaml")
     read = oacp_watch._message_metadata
 
-    def archive_first(project, agent, path, verification):
+    def archive_first(path, verification):
         if path == message:
             path.unlink()
-        return read(project, agent, path, verification)
+        return read(path, verification)
 
     monkeypatch.setattr(oacp_watch, "_message_metadata", archive_first)
     code, events = _watch(home, capsys)
@@ -389,15 +389,21 @@ def test_a_watcher_started_without_stdout_leaves_the_message(home, capsys, text)
     assert _kinds(_watch(home, capsys)[1]) == ["new_message"]
 
 
-def test_a_lost_reader_does_not_keep_later_projects_from_their_baseline(home, capsys) -> None:
+@pytest.mark.parametrize("known", [False, True], ids=["first-run", "known-cursor"])
+@pytest.mark.parametrize("follow", [[], ["--follow"]], ids=["scan", "follow"])
+def test_a_lost_reader_does_not_keep_later_projects_from_their_baseline(
+    home, capsys, follow, known
+) -> None:
     inbox = home / "projects/p2/agents/bob/inbox"
     inbox.mkdir(parents=True)
     both = ["--agent", "bob", "--project", "demo", "--project", "p2", "--json"]
+    if known:
+        assert oacp_watch.main([*both, "--oacp-dir", str(home)]) == 0
     later = (time.time() - 60,) * 2
     for path in (_send(home), inbox / NAME):
         path.write_bytes((home / f"projects/demo/agents/bob/inbox/{NAME}").read_bytes())
         os.utime(path, later)
-    _lose_reader(home, *both, "--since", "5m")
+    _lose_reader(home, *both, *follow, "--since", "5m")
     for path in (inbox / NAME, home / f"projects/demo/agents/bob/inbox/{NAME}"):
         os.utime(path, (time.time() - 600,) * 2)
     capsys.readouterr()

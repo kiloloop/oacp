@@ -54,18 +54,21 @@ With artifact symlinks from a repo checkout:
 oacp init <project> --repo /path/to/repo
 ```
 
-`workspace.json` is generated in the project workspace directory. Symlink it
-into the repo root so the CLI and runtime hooks discover the workspace from
-inside the repo without `OACP_HOME` set (`oacp init` prints this hint):
+This also links the repo to the project: `/path/to/repo/.oacp` becomes a symlink
+to the project's `workspace.json`, so the CLI and runtime hooks find the workspace
+from inside the repo without `OACP_HOME` set. Anything already at `.oacp` stays;
+see [the repo link](workspace-initialization.md#the-repo-link).
+
+To link another repo, or an existing project, create the symlink yourself:
 
 ```bash
-ln -sf $OACP_HOME/projects/<project>/workspace.json /path/to/repo/.oacp
+ln -s "$OACP_HOME/projects/<project>/workspace.json" /path/to/repo/.oacp
 ```
 
-After you move `$OACP_HOME`, link each repo again. Until then commands that find
-the home through the old link stop with an error, unless `OACP_HOME` or
-`--oacp-dir` names the new place. `oacp init` creates the home that the link
-names.
+After you move `$OACP_HOME`, link each repo again; `ln -sfn` replaces the old
+link. Until then commands that find the home through the old link stop with an
+error, unless `OACP_HOME` or `--oacp-dir` names the new place. `oacp init`
+creates the home that the link names.
 
 ## 3) Set up templates (source checkout only)
 

@@ -17,10 +17,6 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from add_agent import (  # noqa: E402
-    CLAUDE_SUPPORTED_MESSAGE_TYPES,
-    CODEX_SUPPORTED_MESSAGE_TYPES,
-)
 import setup_runtime as setup_runtime_module  # noqa: E402
 from setup_runtime import setup_runtime  # noqa: E402
 
@@ -141,194 +137,92 @@ class TestSetupRuntime(unittest.TestCase):
             self.assertIn("AGENTS.md", result["created_files"])
             self.assertIn(".codex/hooks.json", result["created_files"])
 
-    def test_claude_setup_refreshes_only_missing_agent_card_message_types(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            repo_dir = root / "repo"
-            oacp_root = root / "oacp-home"
-            card_path = (
-                oacp_root
-                / "projects"
-                / "demo"
-                / "agents"
-                / "claude"
-                / "agent_card.yaml"
-            )
-            card_path.parent.mkdir(parents=True)
-            card_path.write_text(
-                """# preserve this comment
-version: "0.2.0"
-name: claude
-runtime: claude
-protocol:
-  inbox_path: agents/claude/inbox/
-  outbox_path: agents/claude/outbox/
-  supported_message_types:
-    - task_request
-    - review_request
-""",
-                encoding="utf-8",
-            )
-
-            first = setup_runtime(
-                "claude",
-                repo_dir=repo_dir,
-                project_name="demo",
-                oacp_root=oacp_root,
-            )
-            second = setup_runtime(
-                "claude",
-                repo_dir=repo_dir,
-                project_name="demo",
-                oacp_root=oacp_root,
-            )
-
-            raw = card_path.read_text(encoding="utf-8")
-            card = yaml.safe_load(raw)
-            self.assertIn("# preserve this comment", raw)
-            message_types = card["protocol"]["supported_message_types"]
-            self.assertEqual(set(message_types), set(CLAUDE_SUPPORTED_MESSAGE_TYPES))
-            self.assertEqual(len(message_types), len(CLAUDE_SUPPORTED_MESSAGE_TYPES))
-            self.assertIn(
-                "agents/claude/agent_card.yaml", first["project_created_files"]
-            )
-            self.assertIn(
-                "agents/claude/agent_card.yaml", second["project_skipped_files"]
-            )
-
-    def test_claude_setup_without_project_leaves_agent_cards_alone(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            repo_dir = Path(tmpdir) / "repo"
-
-            result = setup_runtime("claude", repo_dir=repo_dir)
-
-            self.assertEqual(result["project_created_files"], [])
-            self.assertEqual(result["project_skipped_files"], [])
-
-    def test_codex_setup_refreshes_only_missing_agent_card_message_types(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            repo_dir = root / "repo"
-            oacp_root = root / "oacp-home"
-            card_path = (
-                oacp_root / "projects" / "demo" / "agents" / "codex" / "agent_card.yaml"
-            )
-            card_path.parent.mkdir(parents=True)
-            card_path.write_text(
-                """# preserve this comment
-version: "0.2.0"
-name: codex
-runtime: codex
-protocol:
-  inbox_path: agents/codex/inbox/
-  outbox_path: agents/codex/outbox/
-  supported_message_types:
-    - task_request
-""",
-                encoding="utf-8",
-            )
-
-            first = setup_runtime(
-                "codex",
-                repo_dir=repo_dir,
-                project_name="demo",
-                oacp_root=oacp_root,
-            )
-            second = setup_runtime(
-                "codex",
-                repo_dir=repo_dir,
-                project_name="demo",
-                oacp_root=oacp_root,
-            )
-
-            raw = card_path.read_text(encoding="utf-8")
-            card = yaml.safe_load(raw)
-            self.assertIn("# preserve this comment", raw)
-            message_types = card["protocol"]["supported_message_types"]
-            self.assertEqual(set(message_types), set(CODEX_SUPPORTED_MESSAGE_TYPES))
-            self.assertEqual(len(message_types), len(CODEX_SUPPORTED_MESSAGE_TYPES))
-            self.assertIn(
-                "agents/codex/agent_card.yaml", first["project_created_files"]
-            )
-            self.assertIn(
-                "agents/codex/agent_card.yaml", second["project_skipped_files"]
-            )
-
-    def test_agent_card_refresh_handles_valid_formatting_variants(self) -> None:
+    def test_setup_appends_missing_types_once_and_preserves_card_format(self) -> None:
+        # Check the order written to disk independently of the runtime constants.
+        required = [
+            "task_request",
+            "question",
+            "notification",
+            "handoff",
+            "handoff_complete",
+            "review_request",
+            "review_feedback",
+            "review_addressed",
+            "review_lgtm",
+            "follow_up",
+            "brainstorm_request",
+            "brainstorm_followup",
+        ]
         variants = {
-            "indentationless-sequence": (
-                'version: "0.2.0"\n'
-                "name: {agent}\n"
-                "runtime: {agent}\n"
-                "protocol:\n"
-                "  inbox_path: agents/{agent}/inbox/\n"
-                "  outbox_path: agents/{agent}/outbox/\n"
-                "  supported_message_types:\n"
-                "  - task_request\n"
-                "  - review_request\n"
-            ),
-            "no-final-newline": (
-                'version: "0.2.0"\n'
-                "name: {agent}\n"
-                "runtime: {agent}\n"
-                "protocol:\n"
-                "  inbox_path: agents/{agent}/inbox/\n"
-                "  outbox_path: agents/{agent}/outbox/\n"
-                "  supported_message_types:\n"
-                "    - task_request\n"
-                "    - review_request"
-            ),
+            "standard": "    - task_request\n",
+            "multiple": "    - task_request\n    - review_request\n",
+            "indentationless": "  - task_request\n  - review_request\n",
+            "no-final-newline": "    - task_request\n    - review_request",
         }
-        required = {
-            "claude": CLAUDE_SUPPORTED_MESSAGE_TYPES,
-            "codex": CODEX_SUPPORTED_MESSAGE_TYPES,
-        }
-        for runtime, required_types in required.items():
-            for label, template in variants.items():
-                with self.subTest(runtime=runtime, variant=label):
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        root = Path(tmpdir)
-                        repo_dir = root / "repo"
-                        oacp_root = root / "oacp-home"
-                        card_path = (
-                            oacp_root
-                            / "projects"
-                            / "demo"
-                            / "agents"
-                            / runtime
-                            / "agent_card.yaml"
-                        )
-                        card_path.parent.mkdir(parents=True)
-                        card_path.write_text(
-                            template.format(agent=runtime), encoding="utf-8"
-                        )
+        for runtime in ("claude", "codex"):
+            for label, items in variants.items():
+                with (
+                    self.subTest(runtime=runtime, variant=label),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    home = Path(tmp) / "home"
+                    relative = Path("agents") / runtime / "agent_card.yaml"
+                    path = home / "projects" / "demo" / relative
+                    path.parent.mkdir(parents=True)
+                    raw = (
+                        '# preserve this comment\nversion: "0.2.0"\n'
+                        f"name: {runtime}\nruntime: {runtime}\n"
+                        "protocol:\n"
+                        f"  inbox_path: agents/{runtime}/inbox/\n"
+                        f"  outbox_path: agents/{runtime}/outbox/\n"
+                        f"  supported_message_types:\n{items}"
+                    )
+                    path.write_text(raw, encoding="utf-8")
+                    kwargs = dict(
+                        repo_dir=Path(tmp) / "repo", project_name="demo", oacp_root=home
+                    )
+                    first = setup_runtime(runtime, **kwargs)
+                    updated = path.read_text(encoding="utf-8")
+                    second = setup_runtime(runtime, **kwargs)
 
-                        setup_runtime(
-                            runtime,
-                            repo_dir=repo_dir,
-                            project_name="demo",
-                            oacp_root=oacp_root,
-                        )
-                        after_first = card_path.read_text(encoding="utf-8")
-                        setup_runtime(
-                            runtime,
-                            repo_dir=repo_dir,
-                            project_name="demo",
-                            oacp_root=oacp_root,
-                        )
-                        after_second = card_path.read_text(encoding="utf-8")
+                    self.assertIn(str(relative), first["project_created_files"])
+                    self.assertIn(str(relative), second["project_skipped_files"])
+                    self.assertTrue(updated.startswith(raw))
+                    self.assertEqual(path.read_text(encoding="utf-8"), updated)
+                    existing = yaml.safe_load(raw)["protocol"][
+                        "supported_message_types"
+                    ]
+                    self.assertEqual(
+                        yaml.safe_load(updated)["protocol"]["supported_message_types"],
+                        existing + [kind for kind in required if kind not in existing],
+                    )
 
-                        existing = ["task_request", "review_request"]
-                        expected = existing + [
-                            item
-                            for item in required_types
-                            if item not in existing
-                        ]
-                        card = yaml.safe_load(after_first)
-                        self.assertEqual(
-                            card["protocol"]["supported_message_types"], expected
-                        )
-                        self.assertEqual(after_second, after_first)
+    def test_setup_without_project_leaves_agent_cards_alone(self) -> None:
+        for runtime in ("claude", "codex"):
+            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as tmp:
+                result = setup_runtime(runtime, repo_dir=Path(tmp) / "repo")
+                self.assertEqual(result["project_created_files"], [])
+                self.assertEqual(result["project_skipped_files"], [])
+
+    def test_invalid_card_in_default_home_is_preserved_with_warning(self) -> None:
+        for runtime in ("claude", "codex"):
+            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp) / "home"
+                card = (
+                    home / "projects" / "demo" / "agents" / runtime / "agent_card.yaml"
+                )
+                card.parent.mkdir(parents=True)
+                card.write_text("protocol: []\n", encoding="utf-8")
+                with (
+                    mock.patch.dict("os.environ", {"OACP_HOME": str(home)}),
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    result = setup_runtime(
+                        runtime, repo_dir=Path(tmp) / "repo", project_name="demo"
+                    )
+                self.assertIn(str(card), result["warning_files"])
+                self.assertIn(f"Warning: {card}: ", err.getvalue())
+                self.assertEqual(card.read_text(encoding="utf-8"), "protocol: []\n")
 
     def test_gemini_creates_rules_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -956,38 +850,35 @@ protocol:
             self.assertEqual(len(commands), 1)
             self.assertTrue(commands[0].startswith("oacp session-init --hook"))
 
-    def test_codex_hooks_warns_when_existing_file_is_not_object(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            repo_dir = Path(tmpdir)
-            hooks_file = repo_dir / ".codex" / "hooks.json"
-            hooks_file.parent.mkdir(parents=True)
-            hooks_file.write_text("[]", encoding="utf-8")
-
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr):
-                result = setup_runtime(
-                    "codex", repo_dir=repo_dir, project_name="demo"
-                )
-
-            self.assertIn(".codex/hooks.json", result["warning_files"])
-            self.assertIn("expected a JSON object", stderr.getvalue())
-            self.assertEqual(hooks_file.read_text(encoding="utf-8"), "[]")
-
-    def test_claude_settings_warns_when_existing_settings_is_not_object(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            repo_dir = Path(tmpdir)
-            settings = repo_dir / ".claude" / "settings.json"
-            settings.parent.mkdir(parents=True)
-            settings.write_text("[]", encoding="utf-8")
-
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr):
-                result = setup_runtime("claude", repo_dir=repo_dir, project_name="demo")
-
-            self.assertIn(".claude/settings.json", result["warning_files"])
-            self.assertNotIn(".claude/settings.json", result["skipped_files"])
-            self.assertIn("expected a JSON object", stderr.getvalue())
-            self.assertEqual(settings.read_text(encoding="utf-8"), "[]")
+    def test_malformed_hook_settings_are_preserved_with_warning(self) -> None:
+        for runtime, name in (
+            ("codex", ".codex/hooks.json"),
+            ("claude", ".claude/settings.json"),
+        ):
+            for text, warning in (
+                ("{", "invalid JSON"),
+                ("[]", "expected a JSON object"),
+                ('{"hooks": []}', "expected hooks to be a JSON object"),
+            ):
+                with (
+                    self.subTest(runtime=runtime, text=text),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    repo = Path(tmp)
+                    settings = repo / name
+                    settings.parent.mkdir(parents=True)
+                    settings.write_text(text, encoding="utf-8")
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        result = setup_runtime(
+                            runtime,
+                            repo_dir=repo,
+                            project_name="demo",
+                            oacp_root=repo / "home",
+                        )
+                    self.assertIn(str(Path(name)), result["warning_files"])
+                    self.assertNotIn(str(Path(name)), result["skipped_files"])
+                    self.assertIn(warning, err.getvalue())
+                    self.assertEqual(settings.read_text(encoding="utf-8"), text)
 
     # --- migration pass: preservation guarantees -------------------------
 

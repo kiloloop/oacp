@@ -11,7 +11,7 @@ import json
 import shlex
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from add_agent import (
     CLAUDE_SUPPORTED_MESSAGE_TYPES,
@@ -246,176 +246,96 @@ def _is_codex_session_start_command(command: Any) -> bool:
     prefix = list(CODEX_SESSION_START_COMMAND_PREFIX)
     if argv[: len(prefix)] != prefix:
         return False
-    rest = argv[len(prefix) :]
+    options = iter(argv[len(prefix):])
     seen = set()
-    index = 0
-    while index < len(rest):
-        token = rest[index]
-        if token in seen:
+    for option in options:
+        if option in seen:
             return False
-        seen.add(token)
-        if token == CODEX_LEGACY_PULL_FLAG:
-            index += 1
+        seen.add(option)
+        if option == CODEX_LEGACY_PULL_FLAG:
             continue
-        if token in CODEX_SESSION_START_VALUE_OPTIONS and index + 1 < len(rest):
-            value = rest[index + 1]
-            if value.startswith("-") or (
-                not literal
-                and any(char in value for char in CODEX_SHELL_EXPANSION_CHARS)
-            ):
-                return False
-            index += 2
-            continue
-        return False
+        if option not in CODEX_SESSION_START_VALUE_OPTIONS:
+            return False
+        value = next(options, None)
+        if value is None or value.startswith("-"):
+            return False
+        if not literal and any(char in value for char in CODEX_SHELL_EXPANSION_CHARS):
+            return False
     return True
 
 
-def _has_codex_managed_entry(entries: List[Any]) -> bool:
-    """True when any SessionStart entry already holds a kernel-generated command."""
-    for existing in entries:
-        if not isinstance(existing, dict):
-            continue
-        hooks = existing.get("hooks")
-        if not isinstance(hooks, list):
-            continue
-        for hook in hooks:
-            if isinstance(hook, dict) and _is_codex_session_start_command(
-                hook.get("command")
-            ):
-                return True
-    return False
-
-
-def _replace_codex_session_start_entry(
-    entries: List[Any],
-    replacement: Dict[str, Any],
-    *,
-    create_when_absent: bool = True,
-) -> bool:
-    """Replace all OACP-managed startup hooks while preserving custom entries.
-
-    With ``create_when_absent`` false, a list holding no managed entry is left
-    untouched: setup regenerates the entry it owns, it never introduces one.
-    """
-    updated_entries: List[Any] = []
-    replacement_added = False
-
-    for existing in entries:
-        if not isinstance(existing, dict):
-            updated_entries.append(existing)
-            continue
-        hooks = existing.get("hooks")
-        if not isinstance(hooks, list):
-            updated_entries.append(existing)
-            continue
-        retained_hooks = [
-            hook
-            for hook in hooks
-            if not (
-                isinstance(hook, dict)
-                and _is_codex_session_start_command(hook.get("command"))
-            )
-        ]
-        if len(retained_hooks) == len(hooks):
-            updated_entries.append(existing)
-            continue
-
-        if not replacement_added:
-            updated_entries.append(replacement)
-            replacement_added = True
-        if retained_hooks:
-            retained_entry = dict(existing)
-            retained_entry["hooks"] = retained_hooks
-            updated_entries.append(retained_entry)
-
-    if not replacement_added:
-        if not create_when_absent:
-            return False
-        updated_entries.append(replacement)
-    if updated_entries == entries:
-        return False
-    entries[:] = updated_entries
-    return True
-
-
-def _remove_hook_command(entries: List[Any], command: str) -> bool:
-    """Remove one exact generated command while preserving all custom hooks."""
-    changed = False
-    retained_entries: List[Any] = []
+def _without_hooks(
+    entries: List[Any], matches: Callable[[Any], bool]
+) -> Tuple[List[Any], Optional[int]]:
+    """Keep custom hooks and return where the first managed entry was removed."""
+    kept: List[Any] = []
+    first = None
     for entry in entries:
-        if not isinstance(entry, dict):
-            retained_entries.append(entry)
-            continue
-        hooks = entry.get("hooks")
+        hooks = entry.get("hooks") if isinstance(entry, dict) else None
         if not isinstance(hooks, list):
-            retained_entries.append(entry)
+            kept.append(entry)
             continue
-        retained_hooks = [
-            hook
-            for hook in hooks
-            if not (isinstance(hook, dict) and hook.get("command") == command)
+        remaining = [
+            hook for hook in hooks
+            if not (isinstance(hook, dict) and matches(hook.get("command")))
         ]
-        if len(retained_hooks) == len(hooks):
-            retained_entries.append(entry)
+        if len(remaining) == len(hooks):
+            kept.append(entry)
             continue
-        changed = True
-        if retained_hooks:
-            updated = dict(entry)
-            updated["hooks"] = retained_hooks
-            retained_entries.append(updated)
-    if changed:
-        entries[:] = retained_entries
-    return changed
+        if first is None:
+            first = len(kept)
+        if remaining:
+            kept.append({**entry, "hooks": remaining})
+    return kept, first
 
 
-def _warn_claude_settings(settings_file: Path, message: str) -> None:
-    print(f"Warning: {settings_file}: {message}", file=sys.stderr)
+def _warn(path: Path, message: str) -> None:
+    print(f"Warning: {path}: {message}", file=sys.stderr)
+
+
+def _read_hook_settings(path: Path) -> Optional[Dict[str, Any]]:
+    """Load existing settings without replacing malformed registrations."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        _warn(path, f"invalid JSON ({exc.msg}); skipping hook registration.")
+        return None
+    if not isinstance(data, dict):
+        _warn(path, "expected a JSON object; skipping hook registration.")
+        return None
+    if not isinstance(data.get("hooks", {}), dict):
+        _warn(path, "expected hooks to be a JSON object; skipping hook registration.")
+        return None
+    return data
 
 
 def _write_claude_memory_settings(repo_dir: Path) -> Optional[bool]:
     """Register the envelope hook and retire the generated memory hook entries."""
     settings_file = repo_dir / ".claude" / "settings.json"
     if settings_file.is_file():
-        try:
-            data = json.loads(settings_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            _warn_claude_settings(
-                settings_file,
-                f"invalid JSON ({exc.msg}); skipping hook registration.",
-            )
-            return None
-        if not isinstance(data, dict):
-            _warn_claude_settings(
-                settings_file,
-                "expected a JSON object; skipping hook registration.",
-            )
+        data = _read_hook_settings(settings_file)
+        if data is None:
             return None
     else:
         data = {"$schema": CLAUDE_SETTINGS_SCHEMA}
 
     hooks = data.setdefault("hooks", {})
-    if not isinstance(hooks, dict):
-        _warn_claude_settings(
-            settings_file,
-            "expected hooks to be a JSON object; skipping hook registration.",
-        )
-        return None
-
     changed = False
     for event_name, commands in CLAUDE_LEGACY_MEMORY_REGISTRATIONS.items():
         entries = hooks.get(event_name)
         if not isinstance(entries, list):
             continue
-        for command in commands:
-            if _remove_hook_command(entries, command):
-                changed = True
-        if not entries:
+        remaining, removed_at = _without_hooks(entries, lambda cmd: cmd in commands)
+        if removed_at is not None:
+            hooks[event_name] = remaining
+            changed = True
+        if not remaining:
             del hooks[event_name]
 
     for event_name, entry in CLAUDE_HOOK_COMMANDS.items():
         entries = hooks.setdefault(event_name, [])
         if not isinstance(entries, list):
-            _warn_claude_settings(
+            _warn(
                 settings_file,
                 f"expected hooks.{event_name} to be a list; skipping hook registration.",
             )
@@ -433,7 +353,7 @@ def _write_claude_memory_settings(repo_dir: Path) -> Optional[bool]:
                 encoding="utf-8",
             )
         except OSError as exc:
-            _warn_claude_settings(
+            _warn(
                 settings_file,
                 f"could not write ({exc.strerror or exc}); skipping hook registration.",
             )
@@ -487,7 +407,7 @@ def _retire_claude_legacy_memory_files(repo_dir: Path) -> Tuple[List[str], List[
 def _codex_session_start_command(
     *, project_name: Optional[str], oacp_root: Optional[Path]
 ) -> str:
-    argv = ["oacp", "session-init", "--hook"]
+    argv = list(CODEX_SESSION_START_COMMAND_PREFIX)
     if project_name:
         argv.extend(["--project", project_name])
     if oacp_root is not None:
@@ -515,10 +435,6 @@ def _codex_session_start_entry(
     }
 
 
-def _warn_codex_hooks(hooks_file: Path, message: str) -> None:
-    print(f"Warning: {hooks_file}: {message}", file=sys.stderr)
-
-
 def _write_codex_hooks(
     repo_dir: Path,
     *,
@@ -535,52 +451,32 @@ def _write_codex_hooks(
     hooks_file = repo_dir / ".codex" / "hooks.json"
     file_existed = hooks_file.is_file()
     if file_existed:
-        try:
-            data = json.loads(hooks_file.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            _warn_codex_hooks(
-                hooks_file,
-                f"invalid JSON ({exc.msg}); skipping hook registration.",
-            )
-            return None
-        if not isinstance(data, dict):
-            _warn_codex_hooks(
-                hooks_file,
-                "expected a JSON object; skipping hook registration.",
-            )
+        data = _read_hook_settings(hooks_file)
+        if data is None:
             return None
     else:
         data = {"description": CODEX_HOOKS_DESCRIPTION}
 
     hooks = data.setdefault("hooks", {})
-    if not isinstance(hooks, dict):
-        _warn_codex_hooks(
-            hooks_file,
-            "expected hooks to be a JSON object; skipping hook registration.",
-        )
-        return None
     entries = hooks.setdefault("SessionStart", [])
     if not isinstance(entries, list):
-        _warn_codex_hooks(
+        _warn(
             hooks_file,
             "expected hooks.SessionStart to be a list; skipping hook registration.",
         )
         return None
 
-    # An existing hooks file with no managed entry is the on-disk encoding of a
-    # deliberate "startup stays off" choice; regenerating is setup's job, and
-    # creating one here would silently reverse that policy.
-    if file_existed and not _has_codex_managed_entry(entries):
-        return "unmanaged"
-
-    entry = _codex_session_start_entry(
-        project_name=project_name,
-        oacp_root=oacp_root,
-    )
-    if not _replace_codex_session_start_entry(
-        entries, entry, create_when_absent=not file_existed
-    ):
+    updated, position = _without_hooks(entries, _is_codex_session_start_command)
+    # Existing files without a managed entry deliberately keep startup off.
+    if position is None:
+        if file_existed:
+            return "unmanaged"
+        position = len(updated)
+    entry = _codex_session_start_entry(project_name=project_name, oacp_root=oacp_root)
+    updated.insert(position, entry)
+    if updated == entries:
         return "unchanged"
+    hooks["SessionStart"] = updated
     hooks_file.parent.mkdir(parents=True, exist_ok=True)
     hooks_file.write_text(
         json.dumps(data, indent=2, sort_keys=True) + "\n",
@@ -667,7 +563,12 @@ def setup_runtime(
     project_created_files: List[str] = []
     project_skipped_files: List[str] = []
 
+    def write_repo_file(path: Path, content: str) -> None:
+        target = created_files if _write_if_missing(path, content) else skipped_files
+        target.append(str(path.relative_to(repo_dir)))
+
     project_label = project_name or "<project>"
+    card_types: Optional[Sequence[str]] = None
 
     if runtime == "claude":
         # .claude/agents/<project>.md from template
@@ -689,11 +590,9 @@ def setup_runtime(
             template_content = template_content.replace(
                 AGENT_TEMPLATE_NAME_LINE, f"name: {project_label}\n", 1
             )
-        agent_file = repo_dir / ".claude" / "agents" / f"{project_label}.md"
-        if _write_if_missing(agent_file, template_content):
-            created_files.append(str(agent_file.relative_to(repo_dir)))
-        else:
-            skipped_files.append(str(agent_file.relative_to(repo_dir)))
+        write_repo_file(
+            repo_dir / ".claude" / "agents" / f"{project_label}.md", template_content
+        )
 
         # .claude/skills/ directory
         skills_dir = repo_dir / ".claude" / "skills"
@@ -721,35 +620,10 @@ def setup_runtime(
             retired_files.extend(retired)
             skipped_files.extend(kept)
 
-        if project_name:
-            if oacp_root is None:
-                from _oacp_env import resolve_oacp_home
-
-                oacp_root = resolve_oacp_home()
-            project_dir = oacp_root / "projects" / project_name
-            card_path = project_dir / "agents" / "claude" / "agent_card.yaml"
-            if card_path.is_file():
-                relative_card = str(card_path.relative_to(project_dir))
-                try:
-                    card_changed = ensure_agent_card_message_types(
-                        card_path,
-                        CLAUDE_SUPPORTED_MESSAGE_TYPES,
-                    )
-                except (OSError, ValueError) as exc:
-                    _warn_claude_settings(card_path, str(exc))
-                    warning_files.append(str(card_path))
-                else:
-                    target = (
-                        project_created_files if card_changed else project_skipped_files
-                    )
-                    target.append(relative_card)
+        card_types = CLAUDE_SUPPORTED_MESSAGE_TYPES
 
     elif runtime == "codex":
-        agents_md = repo_dir / "AGENTS.md"
-        if _write_if_missing(agents_md, CODEX_AGENTS_MD):
-            created_files.append("AGENTS.md")
-        else:
-            skipped_files.append("AGENTS.md")
+        write_repo_file(repo_dir / "AGENTS.md", CODEX_AGENTS_MD)
 
         hooks_file = repo_dir / ".codex" / "hooks.json"
         hooks_result = _write_codex_hooks(
@@ -766,35 +640,10 @@ def setup_runtime(
         else:
             warning_files.append(str(hooks_file.relative_to(repo_dir)))
 
-        if project_name:
-            if oacp_root is None:
-                from _oacp_env import resolve_oacp_home
-
-                oacp_root = resolve_oacp_home()
-            project_dir = oacp_root / "projects" / project_name
-            card_path = project_dir / "agents" / "codex" / "agent_card.yaml"
-            if card_path.is_file():
-                relative_card = str(card_path.relative_to(project_dir))
-                try:
-                    card_changed = ensure_agent_card_message_types(
-                        card_path,
-                        CODEX_SUPPORTED_MESSAGE_TYPES,
-                    )
-                except (OSError, ValueError) as exc:
-                    _warn_codex_hooks(card_path, str(exc))
-                    warning_files.append(str(card_path))
-                else:
-                    target = (
-                        project_created_files if card_changed else project_skipped_files
-                    )
-                    target.append(relative_card)
+        card_types = CODEX_SUPPORTED_MESSAGE_TYPES
 
     elif runtime == "gemini":
-        rules_file = repo_dir / ".agent" / "rules" / "oacp.md"
-        if _write_if_missing(rules_file, GEMINI_OACP_RULES):
-            created_files.append(str(rules_file.relative_to(repo_dir)))
-        else:
-            skipped_files.append(str(rules_file.relative_to(repo_dir)))
+        write_repo_file(repo_dir / ".agent" / "rules" / "oacp.md", GEMINI_OACP_RULES)
 
     elif runtime == "cursor":
         if project_name:
@@ -817,11 +666,24 @@ def setup_runtime(
             project_created_files.extend(result["created_files"])
             project_skipped_files.extend(result["skipped_files"])
 
-        todo_file = repo_dir / ".cursor" / "rules" / "oacp.todo.mdc"
-        if _write_if_missing(todo_file, CURSOR_OACP_TODO):
-            created_files.append(str(todo_file.relative_to(repo_dir)))
-        else:
-            skipped_files.append(str(todo_file.relative_to(repo_dir)))
+        write_repo_file(repo_dir / ".cursor" / "rules" / "oacp.todo.mdc", CURSOR_OACP_TODO)
+
+    if project_name and card_types is not None:
+        if oacp_root is None:
+            from _oacp_env import resolve_oacp_home
+
+            oacp_root = resolve_oacp_home()
+        project_dir = oacp_root / "projects" / project_name
+        card_path = project_dir / "agents" / runtime / "agent_card.yaml"
+        if card_path.is_file():
+            try:
+                changed = ensure_agent_card_message_types(card_path, card_types)
+            except (OSError, ValueError) as exc:
+                _warn(card_path, str(exc))
+                warning_files.append(str(card_path))
+            else:
+                target = project_created_files if changed else project_skipped_files
+                target.append(str(card_path.relative_to(project_dir)))
 
     return {
         "created_files": created_files,
@@ -890,15 +752,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"  + {f}")
         for f in result["project_skipped_files"]:
             print(f"  ~ {f} (already exists, skipped)")
-    if (
-        not result["created_files"]
-        and not result["retired_files"]
-        and not result["skipped_files"]
-        and not result["warning_files"]
-        and not result["project_created_files"]
-        and not result["project_skipped_files"]
-    ):
-        print("  (no files to create)")
     return 0
 
 
