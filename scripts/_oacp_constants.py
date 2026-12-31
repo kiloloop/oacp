@@ -24,6 +24,21 @@ SPEC_VERSION = "0.5.5"
 CREATABLE_RUNTIMES = ("claude", "codex", "cursor", "gemini")
 ALL_RUNTIMES = ("claude", "codex", "cursor", "gemini", "human", "unknown")
 CODEX_SESSION_START_CONTEXT_LIMIT = 2_500
+# Order matters when appending missing types to an existing agent card.
+MESSAGE_TYPES = (
+    "task_request",
+    "question",
+    "notification",
+    "handoff",
+    "handoff_complete",
+    "review_request",
+    "review_feedback",
+    "review_addressed",
+    "review_lgtm",
+    "follow_up",
+    "brainstorm_request",
+    "brainstorm_followup",
+)
 CANONICAL_CAPABILITIES = {
     "headless",
     "mcp_tools",
@@ -39,6 +54,21 @@ CANONICAL_CAPABILITIES = {
     "async_tasks",
     "image_generation",
 }
+
+
+# Receiver policy vocabulary. The gate reports thresholds in declaration
+# order, while doctor presents them alphabetically.
+VALID_AUTONOMY_MODES = {"always_pause", "auto_review"}
+AUTONOMY_EXTERNAL_SIDE_EFFECT_ACTIONS = {"pause", "allow_pr_artifacts", "allow"}
+NUMERIC_THRESHOLD_KEYS = ("max_estimated_minutes", "max_expected_files_touched")
+POLICY_THRESHOLD_KEYS = (
+    "destructive_ops",
+    "external_side_effects",
+    "auth_config_or_secrets",
+    "dependency_changes",
+    "public_visibility",
+    "git_push_or_deploy",
+)
 
 
 # Immutable directory policy: (scope, relative directory, placeholder marker).
@@ -62,6 +92,34 @@ WORKSPACE_LAYOUT = (
     ("project", "logs", False),
 )
 AGENT_SUBDIRS = tuple(path for scope, path, _ in WORKSPACE_LAYOUT if scope == "agent")
+
+
+def private_review_config_errors(autonomy: dict) -> list[str]:
+    errors = []
+    if not isinstance(autonomy.get("allow_private_reviews", False), bool):
+        errors.append("autonomy.allow_private_reviews must be a boolean")
+
+    repos = autonomy.get("private_repo_allowlist")
+    if repos is None:
+        return errors
+    if not isinstance(repos, list):
+        errors.append("autonomy.private_repo_allowlist must be a list")
+        return errors
+    for repo in repos:
+        if not isinstance(repo, str) or not REPO_SLUG_RE.fullmatch(repo):
+            errors.append("autonomy.private_repo_allowlist entries must use owner/repo")
+    return errors
+
+
+def continuation_grant_config_errors(autonomy: dict) -> list[str]:
+    grants = autonomy.get("continuation_grants")
+    if grants is None:
+        return []
+    if not isinstance(grants, dict):
+        return ["autonomy.continuation_grants must be a mapping"]
+    if not isinstance(grants.get("enabled", False), bool):
+        return ["autonomy.continuation_grants.enabled must be a boolean"]
+    return []
 
 
 def validate_project_name(name: str) -> None:
@@ -178,7 +236,7 @@ def locked_audit(audit_path: Path):
         yield
 
 
-def atomic_replace_yaml(path: Path, data: dict) -> None:
+def atomic_replace_yaml(path: Path, data: dict, *, suffix: str = ".tmp") -> None:
     """Atomically replace a YAML file in place, preserving its mode.
 
     The shared write half of every audit read-modify-write: dump, fsync a
@@ -187,33 +245,11 @@ def atomic_replace_yaml(path: Path, data: dict) -> None:
     target. YAML import stays local so this module keeps loading in
     environments without pyyaml (doctor degrades gracefully there).
     """
-    import os
-    import tempfile
-
     import yaml
 
     path = Path(path)
     content = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    mode = path.stat().st_mode
-    temp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-            temp_path = Path(handle.name)
-        os.chmod(temp_path, mode)
-        os.replace(temp_path, path)
-    finally:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink()
+    _atomic_replace_file(path, content, mode=path.stat().st_mode, suffix=suffix)
 
 
 def atomic_replace_bytes(path: Path, data: bytes) -> None:
@@ -225,26 +261,35 @@ def atomic_replace_bytes(path: Path, data: bytes) -> None:
     fsync + rename discipline as ``atomic_replace_yaml``; callers must
     already hold ``locked_audit`` on the target.
     """
+    path = Path(path)
+    _atomic_replace_file(path, data, mode=path.stat().st_mode, encoding=None)
+
+
+def _atomic_replace_file(
+    path: Path, content: str | bytes, *, mode: int,
+    suffix: str = ".tmp", encoding: str | None = "utf-8",
+) -> None:
+    """Publish a locked file with the caller's mode. No encoding means binary rollback."""
     import os
     import tempfile
 
-    path = Path(path)
-    mode = path.stat().st_mode
     temp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="wb",
+            mode="wb" if encoding is None else "w",
+            encoding=encoding,
             dir=path.parent,
             prefix=f".{path.name}.",
-            suffix=".tmp",
+            suffix=suffix,
             delete=False,
         ) as handle:
-            handle.write(data)
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
             temp_path = Path(handle.name)
         os.chmod(temp_path, mode)
         os.replace(temp_path, path)
+        temp_path = None
     finally:
         if temp_path is not None and temp_path.exists():
             temp_path.unlink()

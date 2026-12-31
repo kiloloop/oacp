@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,16 +17,14 @@ BASH = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
 SCRIPT = str(Path(__file__).resolve().parent.parent / "scripts" / "update_workspace.sh")
 
 
-def run_update(project_root: str, *extra_args: str, env_override: dict | None = None) -> subprocess.CompletedProcess:
+def run_update(
+    project_root: str | Path, *extra_args: str, env_override: dict | None = None
+) -> subprocess.CompletedProcess:
     """Run update_workspace.sh against a temp workspace."""
-    project_name = os.path.basename(project_root)
-    hub_root = os.path.dirname(os.path.dirname(project_root))  # strip projects/<name>
-    env = os.environ.copy()
-    env["OACP_HOME"] = hub_root
-    if env_override:
-        env.update(env_override)
+    root = Path(project_root)
+    env = {**os.environ, "OACP_HOME": str(root.parent.parent), **(env_override or {})}
     return subprocess.run(
-        [BASH, SCRIPT, project_name, *extra_args],
+        [BASH, SCRIPT, root.name, *extra_args],
         capture_output=True,
         text=True,
         errors="surrogateescape",
@@ -67,21 +65,16 @@ class TestGuard(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("Usage:", result.stdout)
 
-    def test_path_traversal_rejected(self):
-        result = subprocess.run(
-            [BASH, SCRIPT, "../../etc"],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("must not contain", result.stderr)
-
-    def test_dot_project_rejected(self):
-        result = subprocess.run(
-            [BASH, SCRIPT, ".hidden"],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("must not contain", result.stderr)
+    def test_invalid_project_rejected_before_writes(self):
+        for name in ("../../etc", ".hidden", "nested\\project"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    [BASH, SCRIPT, name], capture_output=True, text=True,
+                    env={**os.environ, "OACP_HOME": tmp},
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("must not contain", result.stderr)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_empty_project_name_changes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,69 +96,59 @@ class TestGuard(unittest.TestCase):
             self.assertIn("--repo requires a value", result.stderr)
 
 
-class TestDirectoryCreation(unittest.TestCase):
-    """Creates missing dirs that the workspace layout (`oacp init`) defines."""
+class TestUpdatedWorkspace(unittest.TestCase):
+    """Inspect one update of a clean workspace. Mutating tests use fresh copies."""
 
-    def test_creates_state_dir(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            result = run_update(root)
-            self.assertEqual(result.returncode, 0)
-            self.assertTrue(os.path.isdir(os.path.join(root, "state")))
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(make_workspace(tmp.name))
+        result = run_update(cls.root)
+        if result.returncode:
+            raise AssertionError(result.stdout + result.stderr)
 
-    def test_creates_dead_letter_dirs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            for agent in ("codex", "claude", "gemini"):
-                self.assertTrue(
-                    os.path.isdir(os.path.join(root, "agents", agent, "dead_letter")),
-                    f"dead_letter missing for {agent}",
-                )
+    def test_agent_directories(self):
+        for agent in ("codex", "claude", "gemini"):
+            for folder in (
+                "inbox", "inbox/archive", "outbox", "dead_letter",
+                "audit/autonomy_decisions",
+            ):
+                with self.subTest(agent=agent, folder=folder):
+                    path = self.root / "agents" / agent / folder
+                    self.assertTrue(path.is_dir())
+                    self.assertTrue((path / ".gitkeep").is_file())
 
-    def test_creates_inbox_archive_dirs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            for agent in ("codex", "claude", "gemini"):
-                self.assertTrue(
-                    os.path.isdir(
-                        os.path.join(root, "agents", agent, "inbox", "archive")
-                    ),
-                    f"inbox/archive missing for {agent}",
-                )
+    def test_project_directories(self):
+        for folder in (
+            "packets/review", "packets/findings", "packets/test", "packets/deploy",
+            "checkpoints", "merges", "artifacts",
+            "memory", "memory/archive", "state", "logs",
+        ):
+            with self.subTest(folder=folder):
+                path = self.root / folder
+                self.assertTrue(path.is_dir())
+                if folder in {"memory", "memory/archive", "state", "logs"}:
+                    self.assertFalse((path / ".gitkeep").exists())
+                else:
+                    self.assertTrue((path / ".gitkeep").is_file())
 
-    def test_creates_logs_dir(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            self.assertTrue(os.path.isdir(os.path.join(root, "logs")))
+    def test_memory_files(self):
+        memory = self.root / "memory"
+        for name in (
+            "project_facts.md", "decision_log.md", "open_threads.md", "known_debt.md"
+        ):
+            with self.subTest(name=name):
+                self.assertTrue((memory / name).is_file())
+                self.assertGreater((memory / name).stat().st_size, 0)
+        debt = (memory / "known_debt.md").read_text(encoding="utf-8")
+        self.assertIn("# Known Debt", debt)
+        self.assertIn("| Item | Severity | Date Found | Source | Status |", debt)
 
-    def test_creates_memory_archive_dir(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            self.assertTrue(os.path.isdir(os.path.join(root, "memory", "archive")))
-
-    def test_creates_all_expected_dirs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            expected = [
-                "agents/codex/inbox", "agents/codex/inbox/archive",
-                "agents/codex/outbox", "agents/codex/dead_letter",
-                "agents/codex/audit/autonomy_decisions",
-                "agents/claude/inbox", "agents/claude/inbox/archive",
-                "agents/claude/outbox", "agents/claude/dead_letter",
-                "agents/claude/audit/autonomy_decisions",
-                "agents/gemini/inbox", "agents/gemini/inbox/archive",
-                "agents/gemini/outbox", "agents/gemini/dead_letter",
-                "agents/gemini/audit/autonomy_decisions",
-                "packets/review", "packets/findings", "packets/test", "packets/deploy",
-                "checkpoints", "merges", "memory", "memory/archive", "artifacts", "state", "logs",
-            ]
-            for d in expected:
-                self.assertTrue(os.path.isdir(os.path.join(root, d)), f"Missing: {d}")
+    def test_receiver_config(self):
+        config = self.root / "agents" / "codex" / "config.yaml"
+        self.assertTrue(config.is_file())
+        self.assertIn("default_mode: always_pause", config.read_text(encoding="utf-8"))
 
 
 class TestIdempotency(unittest.TestCase):
@@ -179,144 +162,21 @@ class TestIdempotency(unittest.TestCase):
             self.assertEqual(result.returncode, 0)
             self.assertIn("0 created", result.stdout)
 
-
-class TestGitkeep(unittest.TestCase):
-    """Creates .gitkeep in placeholder dirs but not in memory/state/logs."""
-
-    def test_gitkeep_in_inbox(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            self.assertTrue(os.path.isfile(os.path.join(root, "agents", "codex", "inbox", ".gitkeep")))
-
-    def test_gitkeep_in_dead_letter(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            self.assertTrue(os.path.isfile(os.path.join(root, "agents", "claude", "dead_letter", ".gitkeep")))
-
-    def test_gitkeep_in_inbox_archive(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            self.assertTrue(
-                os.path.isfile(
-                    os.path.join(
-                        root, "agents", "claude", "inbox", "archive", ".gitkeep"
-                    )
-                )
-            )
-
-    def test_gitkeep_in_autonomy_audit_dir(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            self.assertTrue(
-                os.path.isfile(
-                    os.path.join(
-                        root,
-                        "agents",
-                        "codex",
-                        "audit",
-                        "autonomy_decisions",
-                        ".gitkeep",
-                    )
-                )
-            )
-
-    def test_no_gitkeep_in_memory(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            self.assertFalse(os.path.isfile(os.path.join(root, "memory", ".gitkeep")))
-
-    def test_no_gitkeep_in_state(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            self.assertFalse(os.path.isfile(os.path.join(root, "state", ".gitkeep")))
-
-    def test_no_gitkeep_in_logs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            self.assertFalse(os.path.isfile(os.path.join(root, "logs", ".gitkeep")))
-
-
-class TestMemoryFiles(unittest.TestCase):
-    """Recreates memory files if missing, never overwrites existing."""
-
-    def test_creates_memory_files_when_missing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            for f in ("project_facts.md", "decision_log.md", "open_threads.md", "known_debt.md"):
-                path = os.path.join(root, "memory", f)
-                self.assertTrue(os.path.isfile(path), f"Missing: memory/{f}")
-                self.assertGreater(os.path.getsize(path), 0, f"Empty: memory/{f}")
-
-    def test_never_overwrites_existing_memory(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            os.makedirs(os.path.join(root, "memory"))
-            sentinel = "DO NOT OVERWRITE THIS CONTENT"
-            facts_path = os.path.join(root, "memory", "project_facts.md")
-            with open(facts_path, "w") as f:
-                f.write(sentinel)
-            run_update(root)
-            with open(facts_path) as f:
-                self.assertEqual(f.read(), sentinel)
-
-    def test_creates_known_debt_template(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            known_debt_path = os.path.join(root, "memory", "known_debt.md")
-            with open(known_debt_path) as f:
-                content = f.read()
-            self.assertIn("# Known Debt", content)
-            self.assertIn("| Item | Severity | Date Found | Source | Status |", content)
-
-
-class TestAutonomyConfig(unittest.TestCase):
-    """Backfills receiver autonomy config and audit dirs."""
-
-    def test_creates_receiver_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            run_update(root)
-            config_path = os.path.join(root, "agents", "codex", "config.yaml")
-            self.assertTrue(os.path.isfile(config_path))
-            with open(config_path) as f:
-                content = f.read()
-            self.assertIn("default_mode: always_pause", content)
-
-    def test_never_overwrites_receiver_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            config_path = os.path.join(root, "agents", "codex", "config.yaml")
-            os.makedirs(os.path.dirname(config_path), exist_ok=True)
-            with open(config_path, "w") as f:
-                f.write("custom: true\n")
-            run_update(root)
-            with open(config_path) as f:
-                self.assertEqual(f.read(), "custom: true\n")
-
-
-class TestNeverRemovesFiles(unittest.TestCase):
-    """Update must never delete existing files."""
-
     def test_existing_files_preserved(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_workspace(tmp)
-            os.makedirs(os.path.join(root, "packets", "review"))
-            custom = os.path.join(root, "packets", "review", "my_packet.md")
-            with open(custom, "w") as f:
-                f.write("custom content")
-            run_update(root)
-            self.assertTrue(os.path.isfile(custom))
-            with open(custom) as f:
-                self.assertEqual(f.read(), "custom content")
+        for name, sentinel in (
+            ("memory/project_facts.md", "DO NOT OVERWRITE THIS CONTENT"),
+            ("agents/codex/config.yaml", "custom: true\n"),
+            ("packets/review/my_packet.md", "custom content"),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(make_workspace(tmp))
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(sentinel, encoding="utf-8")
+                result = run_update(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(path.is_file())
+                self.assertEqual(path.read_text(encoding="utf-8"), sentinel)
 
 
 class TestDryRun(unittest.TestCase):
@@ -328,14 +188,8 @@ class TestDryRun(unittest.TestCase):
             result = run_update(root, "--dry-run")
             self.assertEqual(result.returncode, 0)
             self.assertIn("dry-run", result.stdout)
-            # Only the base project dir should exist — nothing else created
-            entries = set()
-            for dirpath, dirnames, filenames in os.walk(root):
-                for d in dirnames:
-                    entries.add(os.path.join(dirpath, d))
-                for f in filenames:
-                    entries.add(os.path.join(dirpath, f))
-            self.assertEqual(len(entries), 0, f"Dry-run created files: {entries}")
+            # Includes workspace.json, which a normal update would create.
+            self.assertEqual(list(Path(root).iterdir()), [])
 
     def test_dry_run_counts_missing_known_debt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -549,7 +403,46 @@ class TestLinkEdgeCases(unittest.TestCase):
 
 
 class TestWorkspaceJson(unittest.TestCase):
-    """A write that fails midway keeps the old workspace.json."""
+    """Workspace discovery metadata on creation, update and failed writes."""
+
+    def test_creates_workspace_json_when_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(make_workspace(tmp, agents=()))
+            result = run_update(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            path = root / "workspace.json"
+            self.assertTrue(path.is_file())
+            data = json.loads(path.read_text(encoding="utf-8"))
+            expected = {
+                "project_name", "repo_path", "created_at", "updated_at", "spec_version"
+            }
+            self.assertEqual(set(data), expected)
+            self.assertEqual(data["project_name"], "testproj")
+            self.assertIsNone(data["repo_path"])
+
+    def test_refreshes_timestamp_and_version_without_replacing_metadata(self):
+        for repo in (None, "/some/repo"):
+            with self.subTest(repo=repo), tempfile.TemporaryDirectory() as tmp:
+                root = Path(make_workspace(tmp, agents=()))
+                path = root / "workspace.json"
+                initial = {
+                    "project_name": "testproj",
+                    "repo_path": repo,
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "updated_at": "2026-01-01T00:00:00+00:00",
+                    "standards_version": "0.4.0",
+                }
+                path.write_text(json.dumps(initial), encoding="utf-8")
+                result = run_update(root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                updated = json.loads(path.read_text(encoding="utf-8"))
+                self.assertNotEqual(updated["updated_at"], initial["updated_at"])
+                self.assertRegex(updated["spec_version"], r"^\d+\.\d+\.\d+$")
+                # Existing readers may still use the retired standards_version.
+                for key in (
+                    "project_name", "repo_path", "created_at", "standards_version"
+                ):
+                    self.assertEqual(updated[key], initial[key], key)
 
     def test_failed_write_keeps_the_old_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -614,15 +507,6 @@ class TestExistingRoster(unittest.TestCase):
             for path, metadata in before.items():
                 self.assertEqual((path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns), metadata)
             self.assertIn("0 created", run_update(str(root)).stdout)
-
-    def test_backslash_project_is_rejected_before_writes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "OACP_HOME": tmp}
-            result = subprocess.run([BASH, SCRIPT, "nested\\project"],
-                                    capture_output=True, text=True, env=env)
-            self.assertEqual(result.returncode, 2)
-            self.assertIn("must not contain", result.stderr)
-            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 class TestLayoutDecoder(unittest.TestCase):

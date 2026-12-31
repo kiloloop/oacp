@@ -44,6 +44,7 @@ Examples:
   oacp session-init --project my-project
   oacp setup claude --project my-project
   oacp send my-project --to alice --type notification --subject "Done" --body "Completed"
+  oacp trust bootstrap my-project
   oacp trust keygen --agent claude
   oacp trust import /path/to/<kid>.pub.json --project my-project --agent claude
   oacp trust revoke <kid> --project my-project --agent claude
@@ -82,6 +83,11 @@ COMMAND_GROUPS = {
         "list": ("agent_profile.py", ("list",), "List known agents"),
     },
     "trust": {
+        "bootstrap": (
+            "trust_bootstrap.py",
+            (),
+            "Create keys for a project's local agents and pin them to each other",
+        ),
         "keygen": ("key_cli.py", ("gen",), "Generate a local signing key"),
         "keys": ("key_cli.py", ("list",), "List local signing keys"),
         "import": ("trust_cli.py", ("import",), "Import a public key into catalog and pins"),

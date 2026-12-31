@@ -13,8 +13,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from _oacp_constants import AGENT_RE
-from _oacp_yaml import YAMLMappingError, load_yaml_mapping
+from _oacp_constants import AGENT_RE, MESSAGE_TYPES
+from _oacp_yaml import YAMLMappingError, load_yaml_mapping, strip_inline_comment
 
 from message_signing import (  # noqa: E402
     auth_structure_errors,
@@ -52,20 +52,7 @@ OPTIONAL_FIELDS = (
     "auth",
 )
 ALLOWED_FIELDS = set(REQUIRED_FIELDS + OPTIONAL_FIELDS)
-ALLOWED_TYPES = {
-    "task_request",
-    "question",
-    "notification",
-    "follow_up",
-    "handoff",
-    "handoff_complete",
-    "review_request",
-    "review_feedback",
-    "review_addressed",
-    "review_lgtm",
-    "brainstorm_request",
-    "brainstorm_followup",
-}
+ALLOWED_TYPES = set(MESSAGE_TYPES)
 ALLOWED_PRIORITIES = {"P0", "P1", "P2", "P3"}
 ALLOWED_AUTONOMY_HINTS = frozenset({"auto_proceed"})
 REVIEW_TELEMETRY_FIELDS = frozenset({
@@ -118,21 +105,6 @@ class MessageValidationError(Exception):
     """Raised for parse/validation failures."""
 
 
-def _strip_inline_comment(value: str) -> str:
-    in_single = False
-    in_double = False
-    out: List[str] = []
-    for ch in value:
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "#" and not in_single and not in_double:
-            break
-        out.append(ch)
-    return "".join(out).strip()
-
-
 def _unquote(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
         return value[1:-1]
@@ -178,17 +150,11 @@ def _parse_simple_yaml(raw: str) -> Dict[str, Any]:
             data[key] = "\n".join(block_lines)
             continue
 
-        # Handle YAML flow sequence: [item1, item2, ...]
-        stripped_rest = _strip_inline_comment(rest)
-        if stripped_rest.startswith("[") and stripped_rest.endswith("]"):
-            inner = stripped_rest[1:-1]
-            items = [_unquote(item.strip()) for item in inner.split(",") if item.strip()]
-            data[key] = items
-            i += 1
-            continue
-
-        value = _unquote(stripped_rest)
-        data[key] = value
+        value = strip_inline_comment(rest)
+        if value.startswith("[") and value.endswith("]"):
+            data[key] = [_unquote(item.strip()) for item in value[1:-1].split(",") if item.strip()]
+        else:
+            data[key] = _unquote(value)
         i += 1
     return data
 
@@ -233,10 +199,7 @@ def _as_scalar_str(data: Dict[str, Any], key: str, errors: List[str]) -> str:
     if isinstance(value, (dict, list)):
         errors.append(f"field '{key}' must be a scalar string, not nested YAML")
         return ""
-    if value is None:
-        errors.append(f"field '{key}' must be non-empty")
-        return ""
-    result = str(value).strip()
+    result = "" if value is None else str(value).strip()
     if not result:
         errors.append(f"field '{key}' must be non-empty")
     return result
@@ -269,6 +232,18 @@ def _is_nonnegative_number(value: Any) -> bool:
     return math.isfinite(number) and number >= 0
 
 
+def _check_timestamp(field: str, value: str, errors: List[str]) -> None:
+    if not value:
+        return
+    if not UTC_RE.fullmatch(value):
+        errors.append(f"field '{field}' must be UTC RFC3339 seconds format: YYYY-MM-DDTHH:MM:SSZ")
+        return
+    try:
+        dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        errors.append(f"field '{field}' is not a valid UTC timestamp")
+
+
 def validate_message_dict(
     data: Dict[str, Any], *, advisories: Optional[List[Dict[str, str]]] = None
 ) -> List[str]:
@@ -295,7 +270,6 @@ def validate_message_dict(
 
     # Validate 'to' field — accepts string or list of strings (broadcast)
     to_value = data.get("to")
-    recipients: List[str] = []
     if to_value is None:
         errors.append("missing required field: to")
     elif isinstance(to_value, list):
@@ -304,6 +278,7 @@ def validate_message_dict(
         elif len(to_value) > 10:
             errors.append("field 'to' list exceeds maximum of 10 recipients")
         else:
+            recipients: List[str] = []
             for item in to_value:
                 s = str(item).strip()
                 if not s:
@@ -325,8 +300,6 @@ def validate_message_dict(
             errors.append("field 'to' must be non-empty")
         elif not AGENT_RE.fullmatch(recipient_str):
             errors.append(_agent_pattern_error("to"))
-        else:
-            recipients.append(recipient_str)
 
     for optional in OPTIONAL_FIELDS:
         value = data.get(optional, "")
@@ -366,14 +339,7 @@ def validate_message_dict(
                 f"{', '.join(sorted(ALLOWED_AUTONOMY_HINTS))}"
             )
 
-    if created_at:
-        if not UTC_RE.fullmatch(created_at):
-            errors.append("field 'created_at_utc' must be UTC RFC3339 seconds format: YYYY-MM-DDTHH:MM:SSZ")
-        else:
-            try:
-                dt.datetime.strptime(created_at, "%Y-%m-%dT%H:%M:%SZ")
-            except ValueError:
-                errors.append("field 'created_at_utc' is not a valid UTC timestamp")
+    _check_timestamp("created_at_utc", created_at, errors)
 
     related_pr = str(data.get("related_pr", "") or "").strip()
     if related_pr and not related_pr.isdigit():
@@ -393,22 +359,12 @@ def validate_message_dict(
     if context_keys is not None and not isinstance(context_keys, str):
         errors.append("field 'context_keys' must be a string (use YAML block scalar)")
 
-    # Validate expires_at (optional, ISO 8601 UTC)
     expires_at = str(data.get("expires_at", "") or "").strip()
-    if expires_at:
-        if not UTC_RE.fullmatch(expires_at):
-            errors.append("field 'expires_at' must be UTC RFC3339 seconds format: YYYY-MM-DDTHH:MM:SSZ")
-        else:
-            try:
-                dt.datetime.strptime(expires_at, "%Y-%m-%dT%H:%M:%SZ")
-            except ValueError:
-                errors.append("field 'expires_at' is not a valid UTC timestamp")
+    _check_timestamp("expires_at", expires_at, errors)
 
-    # Validate channel (optional, alphanumeric + hyphens + underscores, max 64)
     channel = str(data.get("channel", "") or "").strip()
-    if channel:
-        if not CHANNEL_RE.fullmatch(channel):
-            errors.append("field 'channel' must be 1-64 chars of alphanumeric, hyphens, or underscores")
+    if channel and not CHANNEL_RE.fullmatch(channel):
+        errors.append("field 'channel' must be 1-64 chars of alphanumeric, hyphens, or underscores")
 
     if msg_id and len(msg_id) > 200:
         errors.append("field 'id' is too long (max 200 chars)")

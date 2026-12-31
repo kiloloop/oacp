@@ -843,6 +843,96 @@ def test_import_resigns_enrolled_trust_root(workspace: dict) -> None:
     assert peer["kid"] in pins
 
 
+def test_a_missing_enrolled_trust_file_is_not_an_empty_one(workspace: dict) -> None:
+    from message_verify import TrustRootError
+    from oacp_doctor import check_trust
+    from trust_root import TrustImportError, import_public_stub, revoke_pin
+
+    project_dir = workspace["home"] / "projects" / PROJECT
+    pins_path = workspace["pins_path"]
+    peer = generate_keypair("carol", workspace["home"])
+    stub = Path(peer["public_stub_path"])
+    for receiver in ("dave", "erin"):
+        (project_dir / "agents" / receiver / "inbox").mkdir(parents=True, exist_ok=True)
+        import_public_stub(stub, project_dir, receiver=receiver)
+    revoke_pin(project_dir, peer["kid"], receiver="dave")
+    _enroll_both(workspace)
+    signed = pins_path.read_bytes()
+    pins_path.unlink()
+
+    # A new file would trust the revoked key again, and be signed too.
+    with pytest.raises(TrustRootError, match="missing but enrolled"):
+        import_public_stub(stub, project_dir, receiver="dave")
+    # Nor may a revocation pass over the receiver whose file is gone.
+    for scope in ({"receiver": "dave"}, {"all_receivers": True}):
+        with pytest.raises(TrustRootError, match="missing but enrolled"):
+            revoke_pin(project_dir, peer["kid"], **scope)
+    assert not pins_path.exists()
+    erin = load_allowed_signers(project_dir / "agents" / "erin" / "trust" / pins_path.name)
+    assert erin[peer["kid"]]["status"] == "active"
+    # Doctor names the file, and does not say to import the keys.
+    rows = check_trust(project_dir).results
+    assert any("missing but enrolled" in row.message for row in rows)
+    assert not any("import" in (row.fix_hint or "") for row in rows)
+
+    pins_path.write_bytes(signed)
+    with pytest.raises(TrustImportError, match="is revoked"):
+        import_public_stub(stub, project_dir, receiver="dave")
+    assert revoke_pin(project_dir, peer["kid"], all_receivers=True)["revoked"] == ["erin"]
+
+
+def test_doctor_names_a_missing_enrolled_trust_file_that_was_the_only_one(
+    workspace: dict,
+) -> None:
+    from oacp_doctor import Severity, check_trust
+
+    project_dir = workspace["home"] / "projects" / PROJECT
+    pins_path = workspace["pins_path"]
+    text = pins_path.read_bytes()
+
+    def rows() -> list:
+        return [(row.name, row.severity) for row in check_trust(project_dir).results]
+
+    # Never enrolled, no catalog: signing is not in use.
+    pins_path.unlink()
+    assert rows() == [("trust-root", Severity.skip)]
+
+    pins_path.write_bytes(text)
+    _enroll_both(workspace)
+    signed = pins_path.read_bytes()
+    pins_path.unlink()
+    assert ("trust-pins-unreadable", Severity.error) in rows()
+    assert any("missing but enrolled" in row.message for row in check_trust(project_dir).results)
+
+    pins_path.write_bytes(signed)
+    assert "trust-pins-unreadable" not in dict(rows())
+
+
+def test_doctor_reports_a_missing_enrolled_config(workspace: dict) -> None:
+    from oacp_doctor import Severity, check_autonomy
+
+    project_dir = workspace["home"] / "projects" / PROJECT
+    config_path = workspace["config_path"]
+    text = config_path.read_bytes()
+
+    def row():
+        return next(r for r in check_autonomy(project_dir).results if r.name == "dave/config.yaml")
+
+    # Never enrolled: the defaults apply.
+    config_path.unlink()
+    assert row().severity is Severity.ok and "defaults to always_pause" in row().message
+
+    config_path.write_bytes(text)
+    _enroll_both(workspace)
+    signed = config_path.read_bytes()
+    config_path.unlink()
+    assert row().severity is Severity.error
+    assert "missing but enrolled" in row().message and "always_pause" not in row().message
+
+    config_path.write_bytes(signed)
+    assert row().severity is Severity.ok
+
+
 def _change_pins(workspace: dict, command: str, peer: dict) -> None:
     from trust_root import import_public_stub, revoke_pin
 

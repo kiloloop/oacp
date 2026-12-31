@@ -9,7 +9,6 @@ import argparse
 import json
 import os
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -20,7 +19,7 @@ from _oacp_constants import (
     is_project_folder_name,
     one_line,
     project_name_from_marker,
-    utc_now_iso,
+    utc_now_iso as utc_now,
 )
 from _oacp_env import (
     OacpHomeError,
@@ -58,10 +57,6 @@ DEFAULT_CAPABILITIES = [
 ]
 
 
-def utc_now() -> str:
-    return utc_now_iso(datetime.now(timezone.utc).replace(microsecond=0))
-
-
 def _project_name_from_json(path: Path) -> Optional[str]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -80,11 +75,8 @@ def _project_name_from_workspace_marker(cwd: Path, name: str) -> Optional[str]:
 
 
 def _detect_project_name(cwd: Path) -> Optional[str]:
-    for resolver in (
-        lambda: _project_name_from_workspace_marker(cwd, "workspace.json"),
-        lambda: _project_name_from_workspace_marker(cwd, ".oacp"),
-    ):
-        project = resolver()
+    for name in ("workspace.json", ".oacp"):
+        project = _project_name_from_workspace_marker(cwd, name)
         if project:
             return project
     return _project_name_from_repo(cwd)
@@ -161,7 +153,6 @@ def _parse_capabilities_from_status(raw: str) -> Optional[List[str]]:
     if not isinstance(raw_capabilities, list):
         raise ValueError("status.yaml capabilities must be a list")
 
-    capabilities: List[str] = []
     for capability in raw_capabilities:
         if (
             not isinstance(capability, str)
@@ -174,8 +165,7 @@ def _parse_capabilities_from_status(raw: str) -> Optional[List[str]]:
             raise ValueError(
                 "status.yaml capabilities must use non-empty alphanumeric or underscore keys"
             )
-        capabilities.append(capability)
-    return capabilities
+    return raw_capabilities
 
 
 def _render_status_yaml(
@@ -255,18 +245,7 @@ def _upsert_status_yaml(
 
 
 def _ack_state(value: str) -> str:
-    mapping = {
-        "verified": "ok",
-        "missing": "missing",
-        "error": "error",
-        "skipped": "skipped",
-        "created": "created",
-        "updated": "updated",
-        "dry-run": "dry-run",
-        "project-missing": "project-missing",
-        "no-project": "no-project",
-    }
-    return mapping.get(value, value)
+    return "ok" if value == "verified" else value
 
 
 def run_session_init(
@@ -326,15 +305,10 @@ def run_session_init(
             "and --project not provided"
         )
 
-    for name in PROTOCOL_FILES:
-        state = protocol_results[name]["state"]
-        if state in {"missing", "error"}:
-            warnings.append(f"protocol file {name}: {state}")
-
-    for name in MEMORY_FILES:
-        state = memory_results[name]["state"]
-        if state in {"missing", "error"}:
-            warnings.append(f"memory file {name}: {state}")
+    for group, results in (("protocol", protocol_results), ("memory", memory_results)):
+        for name, result in results.items():
+            if result["state"] in {"missing", "error"}:
+                warnings.append(f"{group} file {name}: {result['state']}")
 
     if "warning" in status_result:
         warnings.append(str(status_result["warning"]))

@@ -53,14 +53,14 @@ import json
 import os
 import stat
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 _scripts_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(_scripts_dir))
 
-from _oacp_constants import locked_audit, utc_now_iso  # noqa: E402
+from _oacp_constants import atomic_replace_yaml, locked_audit, utc_now_iso  # noqa: E402
+from _oacp_env import resolve_oacp_home  # noqa: E402
 from message_signing import (  # noqa: E402
     CRYPTO_AVAILABLE,
     JWS_ALG,
@@ -621,28 +621,7 @@ def attach_message_auth(
         updated = copy.deepcopy(audit)
         updated["result"]["message_auth"] = copy.deepcopy(message_auth)
 
-        content = yaml.safe_dump(updated, sort_keys=False, allow_unicode=True)
-        mode = audit_path.stat().st_mode
-        temp_path: Optional[Path] = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=str(audit_path.parent),
-                prefix=f".{audit_path.name}.",
-                suffix=".ma.tmp",
-                delete=False,
-            ) as handle:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-                temp_path = Path(handle.name)
-            os.chmod(temp_path, mode)
-            os.replace(temp_path, audit_path)
-            temp_path = None
-        finally:
-            if temp_path is not None and temp_path.exists():
-                temp_path.unlink()
+        atomic_replace_yaml(audit_path, updated, suffix=".ma.tmp")
         return updated
 
 
@@ -669,13 +648,9 @@ def _load_pins_policy_checked(
     trust_policy_auth: Optional[Dict[str, Any]] = None
     try:
         if pins_path.is_file():
-            from _oacp_env import resolve_oacp_home
-
             import policy_signing
 
-            home = (
-                resolve_oacp_home(oacp_dir) if oacp_dir else resolve_oacp_home()
-            )
+            home = resolve_oacp_home(oacp_dir or None)
             # One snapshot: the bytes whose policy signature is checked are
             # the bytes the pins are parsed from — the trust file cannot be
             # swapped between its authorization check and its use.
@@ -812,11 +787,10 @@ def receiver_intake_context(
         "trust_error": None,
         "policy_error": None,
     }
-    from _oacp_env import resolve_oacp_home
 
     import policy_signing
 
-    home = resolve_oacp_home(oacp_dir) if oacp_dir else resolve_oacp_home()
+    home = resolve_oacp_home(oacp_dir or None)
     try:
         if not config_path.is_file():
             policy_signing.require_absence_authorized(
@@ -923,14 +897,7 @@ def _resolve_pins_path(args: argparse.Namespace) -> Optional[Path]:
     if args.pins:
         return Path(args.pins)
     if args.project and args.receiver:
-        if args.oacp_dir:
-            from _oacp_env import resolve_oacp_home
-
-            home = resolve_oacp_home(args.oacp_dir)
-        else:
-            from _oacp_env import resolve_oacp_home
-
-            home = resolve_oacp_home()
+        home = resolve_oacp_home(args.oacp_dir or None)
         return (
             home / "projects" / args.project / "agents" / args.receiver
             / ALLOWED_SIGNERS_RELPATH
@@ -995,6 +962,12 @@ def main() -> int:
             pins_path, receiver=args.receiver, oacp_dir=args.oacp_dir
         )
 
+    def verify(raw: bytes) -> Dict[str, Any]:
+        return verify_message(
+            raw, pins, trust_source=str(pins_path) if pins_path else None,
+            trust_error=trust_error,
+        )
+
     if args.batch:
         try:
             for line in sys.stdin:
@@ -1003,17 +976,11 @@ def main() -> int:
                 try:
                     raw = _read_batch_message(path)
                 except (OSError, ValueError) as exc:
-                    verdict = verify_message(
-                        b"", pins, trust_source=str(pins_path) if pins_path else None,
-                        trust_error=trust_error,
-                    )
+                    verdict = verify(b"")
                     verdict.update(status=STATUS_INVALID, payload_sha256=None,
                                    reason=f"cannot read message: {exc}", read_error=True)
                 else:
-                    verdict = verify_message(
-                        raw, pins, trust_source=str(pins_path) if pins_path else None,
-                        trust_error=trust_error,
-                    )
+                    verdict = verify(raw)
                 print(json.dumps(dict(verdict, path=path)), flush=True)
         except (OSError, UnicodeError) as exc:
             print(f"ERROR: batch stream failed: {exc}", file=sys.stderr)
@@ -1024,12 +991,7 @@ def main() -> int:
             return 2
         return 0
 
-    message_auth = verify_message(
-        raw,
-        pins,
-        trust_source=str(pins_path) if pins_path else None,
-        trust_error=trust_error,
-    )
+    message_auth = verify(raw)
 
     if args.quarantine and message_auth["status"] == STATUS_INVALID:
         dead_letter_dir = message_path.parent.parent / DEAD_LETTER_DIRNAME

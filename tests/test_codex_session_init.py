@@ -53,195 +53,316 @@ def _seed_memory(hub_dir: Path, project: str) -> Path:
 
 
 class TestCodexSessionInit(unittest.TestCase):
+    def setUp(self) -> None:
+        # Each case has a fresh synthetic repo. Seed only the memory it needs.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "oacp"
+        self.repo = Path(tmp.name) / "repo"
+        self.protocol = _seed_protocol(self.repo)
+
+    def _init(
+        self,
+        *,
+        project=None,
+        model="gpt-test",
+        status="available",
+        current_task="",
+        dry_run=False,
+    ):
+        return run_session_init(
+            project=project,
+            hub_dir=self.home,
+            cwd=self.repo,
+            model=model,
+            status=status,
+            current_task=current_task,
+            dry_run=dry_run,
+            protocol_dir=self.protocol,
+        )
+
     def test_autodetect_project_from_oacp_json(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
-            _write(repo_dir / ".oacp", json.dumps({"project_name": "demo"}))
+        project_dir = _seed_memory(self.home, "demo")
+        _write(self.repo / ".oacp", json.dumps({"project_name": "demo"}))
 
-            report = run_session_init(
-                project=None,
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="gpt-test",
-                status="available",
-                current_task="",
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
+        report = self._init()
 
-            self.assertEqual(report["project"], "demo")
-            self.assertEqual(
-                report["protocol"]["agent_safety_defaults.md"]["state"], "verified"
-            )
-            self.assertEqual(report["memory"]["project_facts.md"]["state"], "verified")
-            self.assertEqual(report["memory"]["known_debt.md"]["state"], "verified")
-            self.assertEqual(report["status_yaml"]["state"], "created")
-            self.assertIn("project=demo", report["ack"])
-            self.assertIn("status_yaml=created", report["ack"])
-            self.assertIn("context=manifest", report["ack"])
+        self.assertEqual(report["project"], "demo")
+        self.assertEqual(
+            report["protocol"]["agent_safety_defaults.md"]["state"], "verified"
+        )
+        self.assertEqual(report["memory"]["project_facts.md"]["state"], "verified")
+        self.assertEqual(report["memory"]["known_debt.md"]["state"], "verified")
+        self.assertEqual(report["status_yaml"]["state"], "created")
+        self.assertIn("project=demo", report["ack"])
+        self.assertIn("status_yaml=created", report["ack"])
+        self.assertIn("context=manifest", report["ack"])
 
-            status_path = project_dir / "agents" / "codex" / "status.yaml"
-            self.assertTrue(status_path.exists())
-            raw = status_path.read_text(encoding="utf-8")
-            self.assertIn("runtime: codex", raw)
-            self.assertIn("model: gpt-test", raw)
+        status_path = project_dir / "agents" / "codex" / "status.yaml"
+        self.assertTrue(status_path.exists())
+        raw = status_path.read_text(encoding="utf-8")
+        self.assertIn("runtime: codex", raw)
+        self.assertIn("model: gpt-test", raw)
 
     def test_agent_hub_marker_is_not_used(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
-            repo_dir.mkdir(parents=True, exist_ok=True)
-            (repo_dir / ".agent-hub").symlink_to(project_dir)
+        project_dir = _seed_memory(self.home, "demo")
+        (self.repo / ".agent-hub").symlink_to(project_dir)
 
-            report = run_session_init(
-                project=None,
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="gpt-test",
-                status="available",
-                current_task="",
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
+        report = self._init()
 
-            self.assertEqual(report["project"], "")
-            self.assertEqual(report["status_yaml"]["state"], "no-project")
-            self.assertIn("workspace.json or .oacp", report["warnings"][0])
+        self.assertEqual(report["project"], "")
+        self.assertEqual(report["status_yaml"]["state"], "no-project")
+        self.assertIn("workspace.json or .oacp", report["warnings"][0])
 
     def test_autodetect_project_from_workspace_json(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
-            _write(repo_dir / "workspace.json", json.dumps({"project_name": "demo"}))
+        _seed_memory(self.home, "demo")
+        _write(self.repo / "workspace.json", json.dumps({"project_name": "demo"}))
 
-            report = run_session_init(
-                project=None,
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="gpt-test",
-                status="available",
-                current_task="",
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
+        report = self._init()
 
-            self.assertEqual(report["project"], "demo")
-            self.assertEqual(report["status_yaml"]["state"], "created")
+        self.assertEqual(report["project"], "demo")
+        self.assertEqual(report["status_yaml"]["state"], "created")
 
     def test_autodetect_project_from_oacp_symlink(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
-            workspace = project_dir / "workspace.json"
-            _write(workspace, json.dumps({"project_name": "demo"}))
-            repo_dir.mkdir(parents=True, exist_ok=True)
-            (repo_dir / ".oacp").symlink_to(workspace)
+        project_dir = _seed_memory(self.home, "demo")
+        workspace = project_dir / "workspace.json"
+        _write(workspace, json.dumps({"project_name": "demo"}))
+        (self.repo / ".oacp").symlink_to(workspace)
 
-            report = run_session_init(
-                project=None,
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="gpt-test",
-                status="available",
-                current_task="",
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
+        report = self._init()
 
-            self.assertEqual(report["project"], "demo")
-            self.assertEqual(report["status_yaml"]["state"], "created")
+        self.assertEqual(report["project"], "demo")
+        self.assertEqual(report["status_yaml"]["state"], "created")
 
     def test_missing_memory_files_warns_but_succeeds(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = hub_dir / "projects" / "demo"
-            protocol_dir = _seed_protocol(repo_dir)
-            _write(project_dir / "memory" / "project_facts.md", "# facts\n")
+        project_dir = self.home / "projects" / "demo"
+        _write(project_dir / "memory" / "project_facts.md", "# facts\n")
 
-            report = run_session_init(
-                project="demo",
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="gpt-test",
-                status="available",
-                current_task="",
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
+        report = self._init(project="demo")
 
-            self.assertEqual(report["memory"]["project_facts.md"]["state"], "verified")
-            self.assertEqual(report["memory"]["decision_log.md"]["state"], "missing")
-            self.assertEqual(report["memory"]["open_threads.md"]["state"], "missing")
-            self.assertEqual(report["memory"]["known_debt.md"]["state"], "missing")
-            self.assertTrue(
-                any("memory file decision_log.md: missing" in w for w in report["warnings"])
-            )
-            self.assertTrue(
-                any("memory file known_debt.md: missing" in w for w in report["warnings"])
-            )
-            self.assertEqual(report["status_yaml"]["state"], "created")
+        self.assertEqual(report["memory"]["project_facts.md"]["state"], "verified")
+        self.assertEqual(report["memory"]["decision_log.md"]["state"], "missing")
+        self.assertEqual(report["memory"]["open_threads.md"]["state"], "missing")
+        self.assertEqual(report["memory"]["known_debt.md"]["state"], "missing")
+        self.assertTrue(
+            any("memory file decision_log.md: missing" in w for w in report["warnings"])
+        )
+        self.assertTrue(
+            any("memory file known_debt.md: missing" in w for w in report["warnings"])
+        )
+        self.assertEqual(report["status_yaml"]["state"], "created")
 
     def test_updates_existing_status_and_preserves_capabilities(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
+        project_dir = _seed_memory(self.home, "demo")
 
-            status_path = project_dir / "agents" / "codex" / "status.yaml"
-            _write(
-                status_path,
-                "\n".join(
-                    [
-                        "runtime: codex",
-                        "model: old-model",
-                        "status: offline",
-                        'current_task: ""',
-                        "capabilities:",
-                        "  - headless",
-                        "  - shell_access",
-                        'updated_at: "2026-02-01T00:00:00Z"',
-                        "",
-                    ]
-                ),
-            )
+        status_path = project_dir / "agents" / "codex" / "status.yaml"
+        _write(
+            status_path,
+            "\n".join(
+                [
+                    "runtime: codex",
+                    "model: old-model",
+                    "status: offline",
+                    'current_task: ""',
+                    "capabilities:",
+                    "  - headless",
+                    "  - shell_access",
+                    'updated_at: "2026-02-01T00:00:00Z"',
+                    "",
+                ]
+            ),
+        )
 
-            report = run_session_init(
-                project="demo",
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="codex-latest",
-                status="busy",
-                current_task="demo-project#12",
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
+        report = self._init(
+            project="demo",
+            model="codex-latest",
+            status="busy",
+            current_task="demo-project#12",
+        )
 
-            self.assertEqual(report["status_yaml"]["state"], "updated")
-            self.assertTrue(report["status_yaml"]["used_existing_capabilities"])
-            payload = yaml.safe_load(status_path.read_text(encoding="utf-8"))
-            self.assertEqual(payload["model"], "codex-latest")
-            self.assertEqual(payload["status"], "busy")
-            self.assertEqual(payload["current_task"], "demo-project#12")
-            self.assertIn("headless", payload["capabilities"])
-            self.assertIn("shell_access", payload["capabilities"])
+        self.assertEqual(report["status_yaml"]["state"], "updated")
+        self.assertTrue(report["status_yaml"]["used_existing_capabilities"])
+        payload = yaml.safe_load(status_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["model"], "codex-latest")
+        self.assertEqual(payload["status"], "busy")
+        self.assertEqual(payload["current_task"], "demo-project#12")
+        self.assertIn("headless", payload["capabilities"])
+        self.assertIn("shell_access", payload["capabilities"])
 
+    def test_session_init_surfaces_invalid_status_without_rewriting(self) -> None:
+        project_dir = _seed_memory(self.home, "demo")
+
+        status_path = project_dir / "agents" / "codex" / "status.yaml"
+        _write(status_path, "runtime: codex\ncapabilities: not-a-list\n")
+        before = status_path.read_bytes()
+
+        report = self._init(
+            project="demo",
+            model="codex-latest",
+            status="busy",
+            current_task="demo#12",
+        )
+
+        self.assertEqual(report["status_yaml"]["state"], "error")
+        self.assertIn("status_yaml=error", report["ack"])
+        self.assertTrue(
+            any("left unchanged" in warning for warning in report["warnings"])
+        )
+        self.assertEqual(status_path.read_bytes(), before)
+
+    def test_no_project_detected_skips_memory_and_status(self) -> None:
+        report = self._init()
+
+        self.assertEqual(report["project"], "")
+        self.assertEqual(report["memory"]["project_facts.md"]["state"], "skipped")
+        self.assertEqual(report["memory"]["known_debt.md"]["state"], "skipped")
+        self.assertEqual(report["status_yaml"]["state"], "no-project")
+        self.assertIn("project=none", report["ack"])
+
+    def test_dry_run_does_not_write_status_file(self) -> None:
+        project_dir = _seed_memory(self.home, "demo")
+
+        report = self._init(project="demo", dry_run=True)
+
+        self.assertEqual(report["status_yaml"]["state"], "dry-run")
+        status_path = project_dir / "agents" / "codex" / "status.yaml"
+        self.assertFalse(status_path.exists())
+
+    def test_status_yaml_handles_special_characters(self) -> None:
+        project_dir = _seed_memory(self.home, "demo")
+
+        self._init(
+            project="demo",
+            model="gpt-4: turbo",
+            status="offline",
+            current_task='task "quoted"',
+        )
+
+        status_path = project_dir / "agents" / "codex" / "status.yaml"
+        payload = yaml.safe_load(status_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["model"], "gpt-4: turbo")
+        self.assertEqual(payload["status"], "offline")
+        self.assertEqual(payload["current_task"], 'task "quoted"')
+        self.assertNotIn("browser", payload["capabilities"])
+
+    def test_hook_output_is_bounded_and_truthful(self) -> None:
+        _seed_memory(self.home, "demo")
+
+        report = self._init(project="demo", dry_run=True)
+        output = build_session_start_hook_output(report)
+
+        context = output["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(output["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertLessEqual(len(context), HOOK_CONTEXT_CHAR_LIMIT)
+        self.assertIn("verified readability", context)
+        self.assertIn("did not inject the full file contents", context)
+        self.assertIn("Verified inputs: 7 files", context)
+        self.assertIn("agent_safety_defaults.md", context)
+        self.assertIn("known_debt.md", context)
+        self.assertIn("on demand by default", context)
+        self.assertIn("Read applicable org rules and decisions", context)
+        self.assertNotIn("# safety", context)
+        self.assertNotIn("# facts", context)
+        self.assertIn("SESSION_INIT_ACK: project=demo", context)
+        self.assertNotIn("Memory sync", context)
+        ordered_names = [*session_init.PROTOCOL_FILES, *session_init.MEMORY_FILES]
+        positions = [context.index(name) for name in ordered_names]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_hook_runtime_error_degrades_without_blocking(self) -> None:
+        _seed_memory(self.home, "demo")
+        hook_payload = {
+            "hook_event_name": "SessionStart",
+            "cwd": str(self.repo),
+            "model": "gpt-test",
+            "source": "startup",
+        }
+        stdout = io.StringIO()
+        argv = [
+            "codex_session_init.py",
+            "--hook",
+            "--project",
+            "demo",
+            "--hub-dir",
+            str(self.home),
+        ]
+
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(hook_payload))),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(
+                session_init,
+                "_upsert_status_yaml",
+                side_effect=PermissionError("status.yaml is read-only"),
+            ),
+        ):
+            code = session_init.main()
+
+        self.assertEqual(code, 0)
+        payload = json.loads(stdout.getvalue())
+        self.assertTrue(payload["continue"])
+        self.assertIn("degraded mode", payload["systemMessage"])
+        context = payload["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("PermissionError", context)
+        self.assertIn("run `oacp session-init` manually", context)
+
+    def test_large_org_memory_does_not_change_init_reads_or_context(self) -> None:
+        project_dir = _seed_memory(self.home, "demo")
+        baseline = self._init(project="demo", dry_run=True)
+        baseline_output = build_session_start_hook_output(baseline)
+
+        org_dir = self.home / "org-memory"
+        large_content = "ORG_CONTEXT_SENTINEL\n" * 50_000
+        for name in (
+            "recent.md",
+            "rules.md",
+            "decisions.md",
+            "events/20260905-000000-example.md",
+            "debriefs/demo/2026/09/20260905-codex-example.md",
+        ):
+            _write(org_dir / name, large_content)
+
+        actual_reads = []
+        org_memory_reads = []
+        original_read = Path.read_text
+
+        def record_read(path, *args, **read_kwargs):
+            actual_reads.append(path)
+            if org_dir in path.parents:
+                org_memory_reads.append(path)
+            return original_read(path, *args, **read_kwargs)
+
+        with mock.patch.object(
+            Path, "read_text", autospec=True, side_effect=record_read
+        ):
+            report = self._init(project="demo", dry_run=True)
+            output = build_session_start_hook_output(report)
+
+        self.assertEqual(org_memory_reads, [])
+        self.assertEqual(
+            actual_reads,
+            [self.protocol / name for name in session_init.PROTOCOL_FILES]
+            + [project_dir / "memory" / name for name in session_init.MEMORY_FILES],
+        )
+        self.assertEqual(report, baseline)
+        self.assertEqual(output, baseline_output)
+        self.assertNotIn("ORG_CONTEXT_SENTINEL", json.dumps(output))
+
+    def test_archive_dir_is_not_loaded_during_session_init(self) -> None:
+        project_dir = _seed_memory(self.home, "demo")
+        _write(
+            project_dir / "memory" / "archive" / "20260320T000000Z_notes.md",
+            "# archived\n",
+        )
+
+        report = self._init(project="demo")
+
+        self.assertNotIn("archive", report["memory"])
+        self.assertNotIn("20260320T000000Z_notes.md", report["memory"])
+
+
+class TestStatusYaml(unittest.TestCase):
     def test_rendered_status_round_trips_capabilities(self) -> None:
         capabilities = ["headless", "custom_capability"]
         rendered = session_init._render_status_yaml(
@@ -309,109 +430,8 @@ class TestCodexSessionInit(unittest.TestCase):
                     self.assertIn("left unchanged", result["warning"])
                     self.assertEqual(status_path.read_bytes(), before)
 
-    def test_session_init_surfaces_invalid_status_without_rewriting(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
 
-            status_path = project_dir / "agents" / "codex" / "status.yaml"
-            _write(status_path, "runtime: codex\ncapabilities: not-a-list\n")
-            before = status_path.read_bytes()
-
-            report = run_session_init(
-                project="demo",
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="codex-latest",
-                status="busy",
-                current_task="demo#12",
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
-
-            self.assertEqual(report["status_yaml"]["state"], "error")
-            self.assertIn("status_yaml=error", report["ack"])
-            self.assertTrue(
-                any("left unchanged" in warning for warning in report["warnings"])
-            )
-            self.assertEqual(status_path.read_bytes(), before)
-
-    def test_no_project_detected_skips_memory_and_status(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            protocol_dir = _seed_protocol(repo_dir)
-
-            report = run_session_init(
-                project=None,
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="gpt-test",
-                status="available",
-                current_task="",
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
-
-            self.assertEqual(report["project"], "")
-            self.assertEqual(report["memory"]["project_facts.md"]["state"], "skipped")
-            self.assertEqual(report["memory"]["known_debt.md"]["state"], "skipped")
-            self.assertEqual(report["status_yaml"]["state"], "no-project")
-            self.assertIn("project=none", report["ack"])
-
-    def test_dry_run_does_not_write_status_file(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
-
-            report = run_session_init(
-                project="demo",
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="gpt-test",
-                status="available",
-                current_task="",
-                dry_run=True,
-                protocol_dir=protocol_dir,
-            )
-
-            self.assertEqual(report["status_yaml"]["state"], "dry-run")
-            status_path = project_dir / "agents" / "codex" / "status.yaml"
-            self.assertFalse(status_path.exists())
-
-    def test_status_yaml_handles_special_characters(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
-
-            run_session_init(
-                project="demo",
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model='gpt-4: turbo',
-                status="offline",
-                current_task='task "quoted"',
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
-
-            status_path = project_dir / "agents" / "codex" / "status.yaml"
-            payload = yaml.safe_load(status_path.read_text(encoding="utf-8"))
-            self.assertEqual(payload["model"], "gpt-4: turbo")
-            self.assertEqual(payload["status"], "offline")
-            self.assertEqual(payload["current_task"], 'task "quoted"')
-            self.assertNotIn("browser", payload["capabilities"])
-
+class TestSessionHook(unittest.TestCase):
     def test_parser_accepts_offline_status(self) -> None:
         parser = _build_parser()
         args = parser.parse_args(["--status", "offline"])
@@ -423,46 +443,6 @@ class TestCodexSessionInit(unittest.TestCase):
         self.assertTrue(args.hook)
         self.assertTrue(args.pull_memory)
 
-    def test_hook_output_is_bounded_and_truthful(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
-
-            report = run_session_init(
-                project="demo",
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="gpt-test",
-                status="available",
-                current_task="",
-                dry_run=True,
-                protocol_dir=protocol_dir,
-            )
-            output = build_session_start_hook_output(report)
-
-            context = output["hookSpecificOutput"]["additionalContext"]
-            self.assertEqual(
-                output["hookSpecificOutput"]["hookEventName"], "SessionStart"
-            )
-            self.assertLessEqual(len(context), HOOK_CONTEXT_CHAR_LIMIT)
-            self.assertIn("verified readability", context)
-            self.assertIn("did not inject the full file contents", context)
-            self.assertIn("Verified inputs: 7 files", context)
-            self.assertIn("agent_safety_defaults.md", context)
-            self.assertIn("known_debt.md", context)
-            self.assertIn("on demand by default", context)
-            self.assertIn("Read applicable org rules and decisions", context)
-            self.assertNotIn("# safety", context)
-            self.assertNotIn("# facts", context)
-            self.assertIn("SESSION_INIT_ACK: project=demo", context)
-            self.assertNotIn("Memory sync", context)
-            ordered_names = [*session_init.PROTOCOL_FILES, *session_init.MEMORY_FILES]
-            positions = [context.index(name) for name in ordered_names]
-            self.assertEqual(positions, sorted(positions))
-
     def test_hook_context_uses_registered_limit_and_reports_truncation(self) -> None:
         self.assertEqual(HOOK_CONTEXT_CHAR_LIMIT, CODEX_SESSION_START_CONTEXT_LIMIT)
         context = session_init._bounded_hook_context(
@@ -472,12 +452,13 @@ class TestCodexSessionInit(unittest.TestCase):
         self.assertEqual(len(context), CODEX_SESSION_START_CONTEXT_LIMIT)
         self.assertIn("OACP startup context truncated", context)
 
-    def test_hook_mode_accepts_the_retired_pull_flag_as_a_no_op(self) -> None:
-        hook_payload = {
+    def _hook_with_report(self, *args, **fields):
+        # Synthetic SessionStart input and the manifest returned by a healthy init.
+        event = {
             "hook_event_name": "SessionStart",
             "cwd": "/tmp",
-            "model": "gpt-test",
             "source": "startup",
+            **fields,
         }
         report = {
             "project": "demo",
@@ -494,67 +475,36 @@ class TestCodexSessionInit(unittest.TestCase):
             "warnings": [],
             "ack": "project=demo;context=manifest",
         }
-
-        def fake_init(**kwargs):
-            self.assertEqual(kwargs["model"], "gpt-test")
-            return report
-
-        stdout = io.StringIO()
-        stderr = io.StringIO()
-        with mock.patch.object(sys, "argv", ["codex_session_init.py", "--hook", "--pull-memory"]), mock.patch.object(
-            sys, "stdin", io.StringIO(json.dumps(hook_payload))
-        ), mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr), mock.patch.object(
-            session_init, "run_session_init", side_effect=fake_init
-        ) as init:
-            code = session_init.main()
-
-        self.assertEqual(code, 0)
+        argv = ["codex_session_init.py", "--hook", *args]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(event))),
+            mock.patch.object(sys, "stdout", io.StringIO()) as stdout,
+            mock.patch.object(sys, "stderr", io.StringIO()) as stderr,
+            mock.patch.object(
+                session_init, "run_session_init", return_value=report
+            ) as init,
+        ):
+            self.assertEqual(session_init.main(), 0)
         init.assert_called_once()
+        return json.loads(stdout.getvalue()), stderr.getvalue(), init.call_args.kwargs
+
+    def test_hook_mode_accepts_the_retired_pull_flag_as_a_no_op(self) -> None:
+        payload, warning, args = self._hook_with_report(
+            "--pull-memory", model="gpt-test"
+        )
+        self.assertEqual(args["model"], "gpt-test")
         self.assertFalse(hasattr(session_init, "_pull_memory_report"))
-        self.assertEqual(stderr.getvalue().count("\n"), 1)
-        self.assertIn("no longer pulls", stderr.getvalue())
-        self.assertIn("agent-memory setup codex", stderr.getvalue())
-        payload = json.loads(stdout.getvalue())
-        self.assertEqual(payload["hookSpecificOutput"]["hookEventName"], "SessionStart")
-        self.assertNotIn("Memory sync", payload["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(warning.count("\n"), 1)
+        self.assertIn("no longer pulls", warning)
+        self.assertIn("agent-memory setup codex", warning)
+        output = payload["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "SessionStart")
+        self.assertNotIn("Memory sync", output["additionalContext"])
 
     def test_hook_mode_records_unknown_when_model_is_missing(self) -> None:
-        hook_payload = {
-            "hook_event_name": "SessionStart",
-            "cwd": "/tmp",
-            "source": "startup",
-        }
-        report = {
-            "project": "demo",
-            "hub_dir": "/tmp/oacp",
-            "protocol": {
-                name: {"path": f"/tmp/protocol/{name}", "state": "verified", "bytes": 1}
-                for name in session_init.PROTOCOL_FILES
-            },
-            "memory": {
-                name: {"path": f"/tmp/memory/{name}", "state": "verified", "bytes": 1}
-                for name in session_init.MEMORY_FILES
-            },
-            "status_yaml": {"state": "updated"},
-            "warnings": [],
-            "ack": "project=demo;context=manifest",
-        }
-
-        def fake_init(**kwargs):
-            self.assertEqual(kwargs["model"], "unknown")
-            return report
-
-        stdout = io.StringIO()
-        with (
-            mock.patch.object(sys, "argv", ["codex_session_init.py", "--hook"]),
-            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(hook_payload))),
-            mock.patch.object(sys, "stdout", stdout),
-            mock.patch.object(session_init, "run_session_init", side_effect=fake_init),
-        ):
-            code = session_init.main()
-
-        self.assertEqual(code, 0)
-        payload = json.loads(stdout.getvalue())
+        payload, _, args = self._hook_with_report()
+        self.assertEqual(args["model"], "unknown")
         self.assertIn("systemMessage", payload)
         self.assertIn(
             "status.yaml records model: unknown",
@@ -563,133 +513,17 @@ class TestCodexSessionInit(unittest.TestCase):
 
     def test_invalid_hook_input_degrades_without_blocking(self) -> None:
         stdout = io.StringIO()
-        with mock.patch.object(sys, "argv", ["codex_session_init.py", "--hook"]), mock.patch.object(
-            sys, "stdin", io.StringIO("not-json")
-        ), mock.patch.object(sys, "stdout", stdout):
+        with (
+            mock.patch.object(sys, "argv", ["codex_session_init.py", "--hook"]),
+            mock.patch.object(sys, "stdin", io.StringIO("not-json")),
+            mock.patch.object(sys, "stdout", stdout),
+        ):
             code = session_init.main()
 
         self.assertEqual(code, 0)
         payload = json.loads(stdout.getvalue())
         self.assertTrue(payload["continue"])
         self.assertIn("did not run", payload["hookSpecificOutput"]["additionalContext"])
-
-    def test_hook_runtime_error_degrades_without_blocking(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            _seed_memory(hub_dir, "demo")
-            _seed_protocol(repo_dir)
-            hook_payload = {
-                "hook_event_name": "SessionStart",
-                "cwd": str(repo_dir),
-                "model": "gpt-test",
-                "source": "startup",
-            }
-            stdout = io.StringIO()
-            argv = [
-                "codex_session_init.py",
-                "--hook",
-                "--project",
-                "demo",
-                "--hub-dir",
-                str(hub_dir),
-            ]
-
-            with mock.patch.object(sys, "argv", argv), mock.patch.object(
-                sys, "stdin", io.StringIO(json.dumps(hook_payload))
-            ), mock.patch.object(sys, "stdout", stdout), mock.patch.object(
-                session_init,
-                "_upsert_status_yaml",
-                side_effect=PermissionError("status.yaml is read-only"),
-            ):
-                code = session_init.main()
-
-        self.assertEqual(code, 0)
-        payload = json.loads(stdout.getvalue())
-        self.assertTrue(payload["continue"])
-        self.assertIn("degraded mode", payload["systemMessage"])
-        context = payload["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("PermissionError", context)
-        self.assertIn("run `oacp session-init` manually", context)
-
-    def test_large_org_memory_does_not_change_init_reads_or_context(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
-            kwargs = {
-                "project": "demo",
-                "hub_dir": hub_dir,
-                "cwd": repo_dir,
-                "model": "gpt-test",
-                "status": "available",
-                "current_task": "",
-                "dry_run": True,
-                "protocol_dir": protocol_dir,
-            }
-            baseline = run_session_init(**kwargs)
-            baseline_output = build_session_start_hook_output(baseline)
-
-            org_dir = hub_dir / "org-memory"
-            large_content = "ORG_CONTEXT_SENTINEL\n" * 50_000
-            for name in (
-                "recent.md",
-                "rules.md",
-                "decisions.md",
-                "events/20260905-000000-example.md",
-                "debriefs/demo/2026/09/20260905-codex-example.md",
-            ):
-                _write(org_dir / name, large_content)
-
-            actual_reads = []
-            org_memory_reads = []
-            original_read = Path.read_text
-
-            def record_read(path, *args, **read_kwargs):
-                actual_reads.append(path)
-                if org_dir in path.parents:
-                    org_memory_reads.append(path)
-                return original_read(path, *args, **read_kwargs)
-
-            with mock.patch.object(Path, "read_text", autospec=True, side_effect=record_read):
-                report = run_session_init(**kwargs)
-                output = build_session_start_hook_output(report)
-
-            self.assertEqual(org_memory_reads, [])
-            self.assertEqual(
-                actual_reads,
-                [protocol_dir / name for name in session_init.PROTOCOL_FILES]
-                + [project_dir / "memory" / name for name in session_init.MEMORY_FILES],
-            )
-            self.assertEqual(report, baseline)
-            self.assertEqual(output, baseline_output)
-            self.assertNotIn("ORG_CONTEXT_SENTINEL", json.dumps(output))
-
-    def test_archive_dir_is_not_loaded_during_session_init(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_dir = root / "oacp"
-            repo_dir = root / "repo"
-            project_dir = _seed_memory(hub_dir, "demo")
-            protocol_dir = _seed_protocol(repo_dir)
-            _write(project_dir / "memory" / "archive" / "20260320T000000Z_notes.md", "# archived\n")
-
-            report = run_session_init(
-                project="demo",
-                hub_dir=hub_dir,
-                cwd=repo_dir,
-                model="gpt-test",
-                status="available",
-                current_task="",
-                dry_run=False,
-                protocol_dir=protocol_dir,
-            )
-
-            self.assertNotIn("archive", report["memory"])
-            self.assertNotIn("20260320T000000Z_notes.md", report["memory"])
 
 
 class TestSubfolder(unittest.TestCase):

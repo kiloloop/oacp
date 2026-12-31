@@ -8,7 +8,10 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -26,6 +29,7 @@ from _oacp_constants import (
 from agent_profile import upsert_global_profile
 
 DEFAULT_AGENTS = ("claude", "codex", "cursor")
+REPO_MARKER = ".oacp"
 
 
 class ProjectExistsError(FileExistsError):
@@ -77,9 +81,7 @@ def _agent_gitkeeps(agents: Sequence[str]) -> List[str]:
 
 
 def _parse_link(value: str) -> Tuple[str, str]:
-    if ":" not in value:
-        raise argparse.ArgumentTypeError("link must be SRC:DST")
-    src, dst = value.split(":", 1)
+    src, _, dst = value.partition(":")
     if not src or not dst:
         raise argparse.ArgumentTypeError("link must be SRC:DST")
     return src, dst
@@ -93,7 +95,18 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument(
         "--repo",
         default=None,
-        help="Repo root used for artifact symlinks and recorded in workspace.json",
+        help=(
+            "Repo root the agents work in: recorded in workspace.json, linked to the "
+            "workspace with a .oacp symlink, and used for artifact symlinks"
+        ),
+    )
+    parser.add_argument(
+        "--sign",
+        action="store_true",
+        help=(
+            "Also create a signing key per agent, pin the keys to each other and hold "
+            "unverified messages (runs `oacp trust bootstrap`; needs oacp-cli[crypto])"
+        ),
     )
     parser.add_argument(
         "--link",
@@ -146,6 +159,111 @@ def _receiver_config_template() -> str:
         return path.read_text(encoding="utf-8")
 
 
+def _marker_state(repo_dir: Path, workspace_path: Path) -> Tuple[str, str]:
+    """(status, note) for the repo's marker, without touching anything.
+
+    ``absent`` is the only state init may write into; ``linked`` already names
+    this workspace, and anything else at that path belongs to somebody.
+    """
+    marker = repo_dir / REPO_MARKER
+    if not repo_dir.is_dir():
+        return "skipped", f"{repo_dir} is not a directory"
+    if not (marker.exists() or marker.is_symlink()):
+        return "absent", ""
+    try:
+        if marker.is_symlink() and marker.resolve() == workspace_path.resolve():
+            return "linked", ""
+    except (OSError, RuntimeError):
+        pass  # a link loop resolves to nothing, and is still not ours
+    found = (
+        f"a link to {os.readlink(marker)}" if marker.is_symlink()
+        else "a directory" if marker.is_dir() else "a file"
+    )
+    return "kept", f"{marker} already exists ({found})"
+
+
+def _hide_from_git(repo_dir: Path) -> Tuple[Optional[str], bool]:
+    """Keep the marker out of `git status` through the clone's own exclude file.
+
+    The link names a path on this machine, so it must not be committed, and a
+    tracked .gitignore is the project's to edit. Returns the exclude file when
+    it was changed, and whether git lists the marker all the same: a rule in the
+    repo outranks that file, and a tracked marker is never ignored.
+    """
+    # A caller inside a git hook exports GIT_DIR and friends for its own repo.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(repo_dir), *args],
+            capture_output=True, text=True, env=env, check=False,
+        )
+
+    def listed() -> bool:
+        return git("check-ignore", "-q", REPO_MARKER).returncode == 1
+
+    try:
+        located = git("rev-parse", "--git-path", "info/exclude")
+        if located.returncode != 0 or not listed():
+            return None, False  # not a git work tree (128), or already ignored (0)
+    except OSError:
+        return None, False  # no git
+    try:
+        exclude = repo_dir / located.stdout.strip()  # absolute output wins the join
+        before = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as handle:
+            handle.write(("\n" if before and not before.endswith("\n") else "") + REPO_MARKER + "\n")
+    except (OSError, UnicodeDecodeError):
+        return None, True  # an exclude file that is not ours to repair
+    return str(exclude), listed()
+
+
+def _link_repo(repo_dir: Path, workspace_path: Path) -> Dict[str, Optional[str]]:
+    """Create ``<repo>/.oacp`` -> workspace.json unless something is there.
+
+    Never an error: the workspace is complete without the link, which only
+    saves commands run inside the repo from naming the project.
+    """
+    marker = repo_dir / REPO_MARKER
+    workspace_path = workspace_path.absolute()  # a relative target would resolve in the repo
+    status, note = _marker_state(repo_dir, workspace_path)
+    if status == "kept":
+        target, link = shlex.quote(str(workspace_path)), shlex.quote(str(marker))
+        # `ln` makes the link inside a directory and, forced, deletes a file.
+        note += "; left as it is. " + (
+            f"To point it here: ln -sfn {target} {link}" if marker.is_symlink() else
+            "To link this project, see what it holds and move it aside, then run: "
+            f"test -e {link} || ln -s {target} {link}"
+        )
+    excluded = None
+    if status == "absent":
+        try:
+            marker.symlink_to(workspace_path)
+            status = "created"
+            excluded, listed = _hide_from_git(repo_dir)
+            if listed:
+                note = (
+                    f"git still lists {marker}: a rule in the repo un-ignores it, git tracks it, "
+                    "or .git/info/exclude cannot be edited. The link names a path on this "
+                    "machine, so do not commit it"
+                )
+        except FileExistsError:
+            status, note = "kept", f"{marker} appeared while linking"
+        except (OSError, NotImplementedError) as exc:
+            status = "failed"
+            note = f"could not create {marker}: {exc}"
+            if os.name == "nt":
+                note += (
+                    ". Windows creates symlinks only in Developer Mode or an administrator "
+                    "shell; without one, set OACP_HOME and pass --project"
+                )
+    return {
+        "path": str(marker), "target": str(workspace_path), "status": status,
+        "note": note or None, "git_exclude": excluded,
+    }
+
+
 def plan_workspace(
     project_name: str,
     *,
@@ -153,6 +271,7 @@ def plan_workspace(
     repo_dir: Optional[Path] = None,
     artifact_links: Sequence[Tuple[str, str]] = (),
     agents: Sequence[str] = DEFAULT_AGENTS,
+    sign: bool = False,
 ) -> Dict[str, object]:
     """Describe creation and shared-profile effects without creating even locks."""
     _validate_project_name(project_name)
@@ -198,6 +317,21 @@ def plan_workspace(
             actions.append({"path": str(root / "artifacts" / dst),
                             "operation": "create_symlink" if source.exists() else "skip_missing_source",
                             "target": str(source)})
+        if repo_dir is not None:
+            status, note = _marker_state(repo_dir, root / "workspace.json")
+            action = {"path": str(repo_dir / REPO_MARKER),
+                      "operation": "create_symlink" if status == "absent" else "keep_existing",
+                      "target": str(root / "workspace.json")}
+            actions.append(dict(action, note=note) if note else action)
+        if sign:
+            for agent in dict.fromkeys(agents):
+                actions += [
+                    {"path": str(oacp_root / "keys"), "operation": "ensure_signing_key", "agent": agent},
+                    {"path": str(root / "agents" / agent / "trust" / "allowed_signers.yaml"),
+                     "operation": "pin_project_agents"},
+                    {"path": str(root / "agents" / agent / "config.yaml"),
+                     "operation": "add_signing_block"},
+                ]
     return {"version": 1, "project_root": str(root), "can_apply": not exists,
             "reason": "project_exists" if exists else None, "actions": actions}
 
@@ -268,9 +402,7 @@ def initialize_workspace(
 
     warnings: List[str] = []
     created_links: List[Tuple[str, str]] = []
-    if artifact_links:
-        if repo_dir is None:
-            raise ValueError("--link requires --repo")
+    if repo_dir is not None:
         for src, dst in artifact_links:
             source = repo_dir / src
             destination = project_root / "artifacts" / dst
@@ -281,11 +413,17 @@ def initialize_workspace(
             destination.symlink_to(source)
             created_links.append((dst, str(source)))
 
+    repo_link = _link_repo(repo_dir, workspace_path) if repo_dir is not None else None
+    if repo_link is not None and repo_link["note"]:
+        missing = "" if repo_link["status"] == "created" else f"No {REPO_MARKER} link: "
+        warnings.append(f"{missing}{repo_link['note']}")
+
     return {
         "project_root": project_root,
         "workspace_path": workspace_path,
         "repo_dir": repo_dir,
         "created_links": created_links,
+        "repo_link": repo_link,
         "warnings": warnings,
     }
 
@@ -303,10 +441,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     try:
+        if args.sign:
+            # Init is create-only, so what --sign needs is checked first: a
+            # refusal after creation could not be retried with the same command.
+            from trust_bootstrap import bootstrap_project, require_crypto
+
+            require_crypto()
+            if not agents_list:
+                raise ValueError("--sign needs at least one agent")
         if args.dry_run:
             plan = plan_workspace(args.project_name, oacp_root=oacp_root,
                                   repo_dir=repo_dir, artifact_links=args.link,
-                                  agents=agents_list)
+                                  agents=agents_list, sign=args.sign)
             if args.json_output:
                 print(json.dumps(plan, indent=2))
             else:
@@ -332,9 +478,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
         return code
 
+    trust: Optional[Dict[str, object]] = None
+    trust_error: Optional[str] = None
+    if args.sign:
+        try:
+            trust = bootstrap_project(args.project_name, oacp_root)
+        except (ValueError, OSError) as exc:
+            trust_error = (
+                f"the workspace was created but signing was not set up: {exc}. "
+                f"Fix that, then run: oacp trust bootstrap {args.project_name}"
+            )
+    exit_code = 1 if trust_error or (trust is not None and not trust["ok"]) else 0
+
     if args.json_output:
-        print(json.dumps(dict(result, version=1), default=str, indent=2))
-        return 0
+        payload = dict(result, version=1)
+        if args.sign:
+            payload["trust"] = trust if trust is not None else {"ok": False, "message": trust_error}
+        print(json.dumps(payload, default=str, indent=2))
+        return exit_code
 
     if result["created_links"]:
         print(f"Creating artifact symlinks from repo: {repo_dir}")
@@ -343,12 +504,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for warning in result["warnings"]:
         print(f"  ! {warning}")
 
-    project_root = result["project_root"]
-    print(f"Initialized project workspace: {project_root}")
-    if repo_dir is not None:
-        print("  To link a runtime repo, symlink workspace.json into the repo root:")
-        print(f"    ln -sf {project_root / 'workspace.json'} <repo>/.oacp")
-    return 0
+    print(f"Initialized project workspace: {result['project_root']}")
+    link = result["repo_link"]
+    if link is not None and link["status"] in ("created", "linked"):
+        hidden = (
+            " (hidden from git through .git/info/exclude)"
+            if link["git_exclude"] and not link["note"] else ""
+        )
+        print(f"  {link['path']} -> {link['target']}{hidden}")
+    if trust is not None:
+        from trust_bootstrap import render_report
+
+        print(render_report(trust))
+    if trust_error:
+        print(f"Error: {trust_error}", file=sys.stderr)
+    else:
+        # A workspace alone connects nobody; say what does.
+        print(f"Next, in the repo, once per runtime: oacp setup <runtime> --project {args.project_name}")
+    return exit_code
 
 
 if __name__ == "__main__":

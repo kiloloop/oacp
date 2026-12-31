@@ -112,6 +112,12 @@ def _record(
     return record
 
 
+def _pending_record() -> Dict[str, Any]:
+    return _record(
+        decision="auto_accepted", completion_kind="auto_accepted", final_state="pending"
+    )
+
+
 def _write(tmp_path: Path, record: Dict[str, Any], name: str = "20260801T010000Z_a.yaml") -> Path:
     path = tmp_path / name
     path.write_text(yaml.safe_dump(record, sort_keys=False), encoding="utf-8")
@@ -439,18 +445,17 @@ def test_superseded_without_successor_flagged() -> None:
     assert codes == ["superseded_missing_successor"]
 
 
-def test_pending_final_state_is_valid_live_state() -> None:
-    record = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending")
-    assert validate_audit_record(record) == []
-
-
 def test_legacy_born_done_record_stays_valid_and_open(tmp_path: Path) -> None:
     """A `done` receipt with no completion stamp is the pre-0.5.2 auto-accepted
     birth: still valid, still open, and finalizable exactly once."""
     from finalize_autonomy_record import _is_closed
 
     record = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="done")
-    assert [f["code"] for f in validate_audit_record(record)] == ["legacy_born_done_unfinalized"]
+    findings = validate_audit_record(record)
+    assert [(f["code"], f["severity"]) for f in findings] == [
+        ("legacy_born_done_unfinalized", "advisory"),
+    ]
+    assert FINDING_SEVERITIES["legacy_born_done_unfinalized"] == "advisory"
     assert _is_closed(record) is False
 
     path = _write(tmp_path, record)
@@ -478,19 +483,9 @@ def test_legacy_born_done_record_stays_valid_and_open(tmp_path: Path) -> None:
         )
 
 
-def test_validator_flags_legacy_born_done_unfinalized() -> None:
-    # The exact pre-0.5.2 birth: auto-accepted, `done`, no completion stamp.
-    record = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="done")
-    findings = validate_audit_record(record)
-    assert [(f["code"], f["severity"]) for f in findings] == [
-        ("legacy_born_done_unfinalized", "advisory"),
-    ]
-    assert FINDING_SEVERITIES["legacy_born_done_unfinalized"] == "advisory"
-
-
 def test_legacy_born_done_advisory_is_silent_on_pending_and_finalized() -> None:
     # Neither the 0.5.2 birth nor a finalized receipt is legacy history.
-    pending = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending")
+    pending = _pending_record()
     assert validate_audit_record(pending) == []
     finalized = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="done")
     finalized["result"].update({
@@ -587,7 +582,7 @@ def test_done_paused_admission_without_outcome_flagged() -> None:
     assert "terminal_paused_without_outcome" in codes
 
 
-def test_breached_with_empty_fields_flagged() -> None:
+def _paused_checkpoint_record(fields: list[str]) -> Dict[str, Any]:
     record = _record(
         decision="auto_accepted",
         completion_kind="checkpoint_paused",
@@ -596,29 +591,22 @@ def test_breached_with_empty_fields_flagged() -> None:
     record["result"]["threshold_checkpoint"] = {
         "evaluated": True,
         "breached": True,
-        "breached_fields": [],
+        "breached_fields": fields,
         "declaration_errors": [],
         "paused_at_utc": "2026-08-01T01:30:00Z",
         "action": "paused_for_reauthorization",
     }
+    return record
+
+
+def test_breached_with_empty_fields_flagged() -> None:
+    record = _paused_checkpoint_record([])
     codes = [finding["code"] for finding in validate_audit_record(record)]
     assert "breached_empty_fields" in codes
 
 
 def test_noncanonical_axis_names_are_advisory() -> None:
-    record = _record(
-        decision="auto_accepted",
-        completion_kind="checkpoint_paused",
-        final_state="paused",
-    )
-    record["result"]["threshold_checkpoint"] = {
-        "evaluated": True,
-        "breached": True,
-        "breached_fields": ["files_touched_actual"],
-        "declaration_errors": [],
-        "paused_at_utc": "2026-08-01T01:30:00Z",
-        "action": "paused_for_reauthorization",
-    }
+    record = _paused_checkpoint_record(["files_touched_actual"])
     findings = validate_audit_record(record)
     axis = [f for f in findings if f["code"] == "noncanonical_checkpoint_axis"]
     assert axis and axis[0]["severity"] == "advisory"
@@ -685,7 +673,7 @@ def test_sweep_reports_duplicate_yaml_key(tmp_path: Path) -> None:
 
 
 def test_checkpoint_within_envelope_keeps_run_state() -> None:
-    record = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending")
+    record = _pending_record()
     updated, paused = apply_checkpoint(
         record,
         {
@@ -701,7 +689,7 @@ def test_checkpoint_within_envelope_keeps_run_state() -> None:
 
 
 def test_checkpoint_breach_writes_paused_shape() -> None:
-    record = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending")
+    record = _pending_record()
     updated, paused = apply_checkpoint(
         record,
         {
@@ -809,30 +797,9 @@ def test_finalize_done_refuses_undeclared_realized_side_effect(tmp_path: Path) -
 
 
 def test_finalize_reconciles_resolved_checkpoint(tmp_path: Path) -> None:
-    record = _record(
-        decision="auto_accepted",
-        completion_kind="checkpoint_paused",
-        final_state="paused",
-    )
-    record["result"]["threshold_checkpoint"] = {
-        "evaluated": True,
-        "actual_minutes": 50,
-        "actual_files_touched": 3,
-        "side_effects_actual": {},
-        "breached": True,
-        "breached_fields": ["actual_minutes"],
-        "declaration_errors": [],
-        "breach_basis": "realized",
-        "paused_at_utc": "2026-08-01T02:00:00Z",
-        "action": "paused_for_reauthorization",
-        "reauthorization": {
-            "presented": True,
-            "channel": "receiver_human",
-            "decision": "approved",
-            "disposition": "resumed",
-        },
-    }
-    record["result"]["work_started_at_utc"] = "2026-08-01T01:10:00Z"
+    record = _resolved_checkpoint_record()
+    # Older approvals may have no decision timestamp.
+    del record["result"]["threshold_checkpoint"]["reauthorization"]["decided_at_utc"]
     path = _write(tmp_path, record)
     # A scope-less approval covers exactly the extent recorded at the
     # pause, so the terminal actuals may not exceed it.
@@ -852,19 +819,9 @@ def test_finalize_reconciles_resolved_checkpoint(tmp_path: Path) -> None:
 
 
 def test_finalize_done_refuses_unresolved_checkpoint(tmp_path: Path) -> None:
-    record = _record(
-        decision="auto_accepted",
-        completion_kind="checkpoint_paused",
-        final_state="paused",
-    )
-    record["result"]["threshold_checkpoint"] = {
-        "evaluated": True,
-        "breached": True,
-        "breached_fields": ["actual_minutes"],
-        "declaration_errors": [],
-        "paused_at_utc": "2026-08-01T01:30:00Z",
-        "action": "paused_for_reauthorization",
-        "reauthorization": {"presented": False, "disposition": "unanswered"},
+    record = _paused_checkpoint_record(["actual_minutes"])
+    record["result"]["threshold_checkpoint"]["reauthorization"] = {
+        "presented": False, "disposition": "unanswered",
     }
     path = _write(tmp_path, record)
     with pytest.raises(ValueError, match="terminal"):
@@ -1065,17 +1022,9 @@ def test_finalize_error_state_allowed_without_outcome(tmp_path: Path) -> None:
 def test_cli_finalizes_done(tmp_path: Path) -> None:
     record = _record(human_outcome=_human_outcome())
     path = _write(tmp_path, record)
-    rc = main([
-        str(path),
-        "--final-state", "done",
-        "--actual-minutes", "20",
-        "--actual-files-touched", "3",
-        "--started-at", "2026-08-01T01:40:00Z",
-        "--completed-at", "2026-08-01T02:00:00Z",
-        "--realized", "creates_or_updates_pr",
-        "--realized", "commits_changes",
-        "--reply-message-id", "msg-20260801020000-claude-9999",
-    ])
+    rc = main(_finalize_done_argv(
+        path, "--reply-message-id", "msg-20260801020000-claude-9999"
+    ))
     assert rc == 0
     stored = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert stored["result"]["final_state"] == "done"
@@ -1153,7 +1102,7 @@ def test_cli_done_without_runtime_signal_stamps_explicit_unknown(
 def test_cli_runtime_flags_refused_outside_terminal_finalization(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    record = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending")
+    record = _pending_record()
     path = _write(tmp_path, record)
     rc = main([
         str(path),
@@ -1172,7 +1121,7 @@ def test_checkpoint_and_supersession_stamp_no_terminal_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(RUNTIME_MODEL_ENV_VAR, "gpt-5")
-    live = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending")
+    live = _pending_record()
     updated, paused = apply_checkpoint(
         live,
         {
@@ -1217,11 +1166,7 @@ def test_cli_done_without_work_start_fails_without_mutation(tmp_path: Path) -> N
 def test_cli_checkpoint_without_work_start_fails_without_mutation(
     tmp_path: Path,
 ) -> None:
-    record = _record(
-        decision="auto_accepted",
-        completion_kind="auto_accepted",
-        final_state="pending",
-    )
+    record = _pending_record()
     path = _write(tmp_path, record)
     original = path.read_bytes()
 
@@ -1392,7 +1337,7 @@ def test_validator_reports_inconsistent_work_clock() -> None:
 
 
 def test_cli_checkpoint_breach_exits_4(tmp_path: Path) -> None:
-    record = _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending")
+    record = _pending_record()
     path = _write(tmp_path, record)
     rc = main([
         str(path),
@@ -1678,9 +1623,7 @@ def test_validator_accepts_coherent_declared_intent_shape(tmp_path: Path) -> Non
 
 
 def test_declared_intent_checkpoint_round_trips_through_read_back() -> None:
-    record = _record(
-        decision="auto_accepted", completion_kind="auto_accepted", final_state="pending"
-    )
+    record = _pending_record()
     updated, paused = apply_checkpoint(
         record,
         {
@@ -1715,9 +1658,7 @@ def test_finalize_refuses_stored_off_enum_sub_basis(tmp_path: Path) -> None:
 def test_checkpoint_round_trips_waiting_on_peer_through_read_back() -> None:
     # What the evaluator writes for a peer-wait time breach validates clean
     # on read-back; the two sides of the grammar agree.
-    record = _record(
-        decision="auto_accepted", completion_kind="auto_accepted", final_state="pending"
-    )
+    record = _pending_record()
     updated, paused = apply_checkpoint(
         record,
         {
@@ -2819,25 +2760,40 @@ def test_retirement_is_idempotent_and_leaves_unanswered_pause_current():
     assert "pause_intervals" not in unanswered
 
 
-def test_cli_two_pause_lifecycle_derives_clock_from_both_intervals(tmp_path):
+def _cli_decide(path: Path, decision: str, decided_at: str) -> None:
     from record_autonomy_outcome import main as outcome_main
+
+    args = [
+        str(path), "--decision", decision,
+        "--decided-at", decided_at, "--actor", "alice",
+    ]
+    assert outcome_main(args) == 0
+
+
+def _cli_pause(path: Path, name: str, paused_at: str, **actuals: Any) -> None:
+    actuals_path = _write(path.parent, {**actuals, "paused_at_utc": paused_at}, name)
+    args = [
+        str(path), "--checkpoint", "--actuals", str(actuals_path),
+        "--completed-at", paused_at,
+    ]
+    assert main(args) == 4
+
+
+def test_cli_two_pause_lifecycle_derives_clock_from_both_intervals(tmp_path):
     path = _write(tmp_path, _record(envelope=dict(ENVELOPE, estimated_minutes=30)))
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T01:02:00Z", "--actor", "alice"]) == 0
+    _cli_decide(path, "approved", "2026-08-01T01:02:00Z")
 
-    def checkpoint(name, actuals, measured_at):
-        actuals_path = tmp_path / name
-        actuals_path.write_text(yaml.safe_dump(actuals, sort_keys=False), encoding="utf-8")
-        return main([str(path), "--checkpoint", "--actuals", str(actuals_path), "--completed-at", measured_at])
-
-    assert checkpoint("c1.yaml", {"work_started_at_utc": "2026-08-01T01:05:00Z", "actual_files_touched": 1,
-                                  "paused_at_utc": "2026-08-01T01:45:00Z"}, "2026-08-01T01:45:00Z") == 4
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T01:50:00Z", "--actor", "alice"]) == 0
-    assert checkpoint("c2.yaml", {"actual_files_touched": 7, "paused_at_utc": "2026-08-01T02:10:00Z"}, "2026-08-01T02:10:00Z") == 4
+    _cli_pause(
+        path, "c1.yaml", "2026-08-01T01:45:00Z",
+        work_started_at_utc="2026-08-01T01:05:00Z", actual_files_touched=1,
+    )
+    _cli_decide(path, "approved", "2026-08-01T01:50:00Z")
+    _cli_pause(path, "c2.yaml", "2026-08-01T02:10:00Z", actual_files_touched=7)
     stored = load_audit_strict(path)
     assert [e["paused_at_utc"] for e in stored["result"]["pause_intervals"]] == ["2026-08-01T01:45:00Z"]
     assert stored["result"]["pause_intervals"][0]["recorded_at_utc"] == "2026-08-01T02:10:00Z"
     assert stored["result"]["threshold_checkpoint"]["actual_minutes"] == 60  # 65 elapsed minus the 5-minute first pause
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T02:15:00Z", "--actor", "alice"]) == 0
+    _cli_decide(path, "approved", "2026-08-01T02:15:00Z")
 
     assert main([str(path), "--final-state", "done", "--actual-files-touched", "7", "--completed-at", "2026-08-01T02:15:00Z"]) == 0
     done = load_audit_strict(path)
@@ -2928,22 +2884,18 @@ def test_cli_auto_accepted_two_pause_lifecycle_first_answer_lands_in_human_outco
     first checkpoint answer in human_outcome and routes the second into
     reauthorization. Both pauses stay excluded from the derived clock and the
     first answer keeps its provenance."""
-    from record_autonomy_outcome import main as outcome_main
-    path = _write(tmp_path, _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending"))
+    path = _write(tmp_path, _pending_record())
 
-    def checkpoint(name, actuals, measured_at):
-        actuals_path = tmp_path / name
-        actuals_path.write_text(yaml.safe_dump(actuals, sort_keys=False), encoding="utf-8")
-        return main([str(path), "--checkpoint", "--actuals", str(actuals_path), "--completed-at", measured_at])
-
-    assert checkpoint("c1.yaml", {"work_started_at_utc": "2026-08-01T01:00:00Z", "actual_files_touched": 1,
-                                  "paused_at_utc": "2026-08-01T01:50:00Z"}, "2026-08-01T01:50:00Z") == 4
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T01:55:00Z", "--actor", "alice"]) == 0
+    _cli_pause(
+        path, "c1.yaml", "2026-08-01T01:50:00Z",
+        work_started_at_utc="2026-08-01T01:00:00Z", actual_files_touched=1,
+    )
+    _cli_decide(path, "approved", "2026-08-01T01:55:00Z")
     first = load_audit_strict(path)
     assert first["result"]["human_outcome"]["decided_at_utc"] == "2026-08-01T01:55:00Z"
     assert first["result"]["threshold_checkpoint"]["reauthorization"]["cleared_paused_at_utc"] is None
 
-    assert checkpoint("c2.yaml", {"actual_files_touched": 9, "paused_at_utc": "2026-08-01T02:20:00Z"}, "2026-08-01T02:20:00Z") == 4
+    _cli_pause(path, "c2.yaml", "2026-08-01T02:20:00Z", actual_files_touched=9)
     second = load_audit_strict(path)
     assert second["result"]["pause_intervals"] == [{
         "paused_at_utc": "2026-08-01T01:50:00Z",
@@ -2954,7 +2906,7 @@ def test_cli_auto_accepted_two_pause_lifecycle_first_answer_lands_in_human_outco
         "recorded_at_utc": "2026-08-01T02:20:00Z",
     }]
     assert second["result"]["threshold_checkpoint"]["actual_minutes"] == 75  # 80 elapsed minus the 5-minute first pause
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T02:30:00Z", "--actor", "alice"]) == 0
+    _cli_decide(path, "approved", "2026-08-01T02:30:00Z")
 
     assert main([str(path), "--final-state", "done", "--actual-files-touched", "9", "--completed-at", "2026-08-01T02:30:00Z"]) == 0
     done = load_audit_strict(path)
@@ -3001,15 +2953,14 @@ def test_cli_decline_over_a_retained_clear_refuses_terminal_done_unchanged(tmp_p
     the record bytes unchanged, and read-back flags a forged done record."""
     import copy
     from finalize_autonomy_record import _checkpoint_resolved
-    from record_autonomy_outcome import main as outcome_main
     path = _write(tmp_path, _record())
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T01:01:00Z", "--actor", "alice"]) == 0
+    _cli_decide(path, "approved", "2026-08-01T01:01:00Z")
     actuals = tmp_path / "c1.yaml"
     actuals.write_text(yaml.safe_dump({"work_started_at_utc": "2026-08-01T01:05:00Z", "actual_minutes": 50,
                                        "actual_files_touched": 1, "paused_at_utc": "2026-08-01T01:55:00Z"}), encoding="utf-8")
     assert main([str(path), "--checkpoint", "--actuals", str(actuals)]) == 4
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T02:00:00Z", "--actor", "alice"]) == 0
-    assert outcome_main([str(path), "--decision", "declined", "--decided-at", "2026-08-01T02:00:00Z", "--actor", "alice"]) == 0
+    _cli_decide(path, "approved", "2026-08-01T02:00:00Z")
+    _cli_decide(path, "declined", "2026-08-01T02:00:00Z")
     declined = load_audit_strict(path)
     reauth = declined["result"]["threshold_checkpoint"]["reauthorization"]
     assert reauth["disposition"] == "declined" and reauth["cleared_paused_at_utc"] == "2026-08-01T02:00:00Z"
@@ -3025,15 +2976,14 @@ def test_cli_decline_over_a_retained_clear_refuses_terminal_done_unchanged(tmp_p
 
 def test_cli_decline_after_a_first_answer_human_outcome_withdraws_it(tmp_path):
     from finalize_autonomy_record import _checkpoint_resolved
-    from record_autonomy_outcome import main as outcome_main
-    path = _write(tmp_path, _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending"))
-    actuals = tmp_path / "c1.yaml"
-    actuals.write_text(yaml.safe_dump({"work_started_at_utc": "2026-08-01T01:00:00Z", "actual_files_touched": 1,
-                                       "paused_at_utc": "2026-08-01T01:50:00Z"}), encoding="utf-8")
-    assert main([str(path), "--checkpoint", "--actuals", str(actuals), "--completed-at", "2026-08-01T01:50:00Z"]) == 4
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T01:55:00Z", "--actor", "alice"]) == 0
+    path = _write(tmp_path, _pending_record())
+    _cli_pause(
+        path, "c1.yaml", "2026-08-01T01:50:00Z",
+        work_started_at_utc="2026-08-01T01:00:00Z", actual_files_touched=1,
+    )
+    _cli_decide(path, "approved", "2026-08-01T01:55:00Z")
     assert _checkpoint_resolved(load_audit_strict(path))
-    assert outcome_main([str(path), "--decision", "declined", "--decided-at", "2026-08-01T01:56:00Z", "--actor", "alice"]) == 0
+    _cli_decide(path, "declined", "2026-08-01T01:56:00Z")
     declined = load_audit_strict(path)
     assert declined["result"]["human_outcome"]["decided_at_utc"] == "2026-08-01T01:55:00Z"  # the first answer stays as history
     assert declined["result"]["threshold_checkpoint"]["reauthorization"]["disposition"] == "declined"
@@ -3090,7 +3040,6 @@ def test_cli_resumed_checkpoint_leaves_pause_stamp_byte_identical(tmp_path):
 
 
 def test_terminal_time_scope_less_clear_is_deterministic(tmp_path):
-    from record_autonomy_outcome import main as outcome_main
     path = _write(tmp_path, _record(human_outcome=_human_outcome()))
     assert main([str(path), "--final-state", "done", "--started-at", "2026-08-01T01:40:00Z",
                  "--actual-files-touched", "9", "--completed-at", "2026-08-01T02:00:00Z"]) == 4
@@ -3101,7 +3050,7 @@ def test_terminal_time_scope_less_clear_is_deterministic(tmp_path):
     assert stored["result"]["completed_at_utc"] is None and stored["result"]["final_state"] == "paused"
 
     # A scope-less human clear, minutes after the pause.
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T02:05:00Z", "--actor", "alice"]) == 0
+    _cli_decide(path, "approved", "2026-08-01T02:05:00Z")
     assert load_audit_strict(path)["result"]["threshold_checkpoint"]["reauthorization"]["cleared_paused_at_utc"] == "2026-08-01T02:05:00Z"
 
     # Rejected paths, refused without mutation: a later completion, and a checkpoint past completion.
@@ -3161,13 +3110,12 @@ def test_terminal_time_pause_cleared_through_the_first_answer_human_outcome_rout
     breach is answered by the recorder's first-answer route (human_outcome),
     and the frozen clock pins completion exactly as a reauthorization clear
     does."""
-    from record_autonomy_outcome import main as outcome_main
-    path = _write(tmp_path, _record(decision="auto_accepted", completion_kind="auto_accepted", final_state="pending"))
+    path = _write(tmp_path, _pending_record())
     assert main([str(path), "--final-state", "done", "--started-at", "2026-08-01T01:00:00Z",
                  "--actual-files-touched", "9", "--completed-at", "2026-08-01T02:00:00Z"]) == 4
     paused = load_audit_strict(path)["result"]["threshold_checkpoint"]
     assert paused["terminal_time"] is True and paused["paused_at_utc"] == "2026-08-01T02:00:00Z"
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T02:30:00Z", "--actor", "alice"]) == 0
+    _cli_decide(path, "approved", "2026-08-01T02:30:00Z")
     answered = load_audit_strict(path)
     assert answered["result"]["human_outcome"]["decided_at_utc"] == "2026-08-01T02:30:00Z"
     assert answered["result"]["threshold_checkpoint"]["reauthorization"]["cleared_paused_at_utc"] is None
@@ -3188,7 +3136,6 @@ def test_library_terminal_write_after_a_delayed_clear_derives_to_the_pin(tmp_pat
     must bind the endpoint before the adjustment validation and the derived
     clock read it, whatever the adjustment history."""
     import copy
-    from record_autonomy_outcome import main as outcome_main
     path = tmp_path / "a.yaml"
     paused, is_paused = finalize_audit_record(
         path, _record(human_outcome=_human_outcome()), final_state="done",
@@ -3200,7 +3147,7 @@ def test_library_terminal_write_after_a_delayed_clear_derives_to_the_pin(tmp_pat
     assert paused["result"]["threshold_checkpoint"]["actual_minutes"] == minutes
     assert "clock_adjustments" in paused["result"]
     _write(tmp_path, paused, name="a.yaml")
-    assert outcome_main([str(path), "--decision", "approved", "--decided-at", "2026-08-01T02:05:00Z", "--actor", "alice"]) == 0
+    _cli_decide(path, "approved", "2026-08-01T02:05:00Z")
     answered = load_audit_strict(path)
     before = copy.deepcopy(answered)
 
@@ -3459,9 +3406,7 @@ def _legacy_prospective_clear_record() -> Dict[str, Any]:
     """The shape an older writer stored for a scoped grant decided before the
     pause it answers: the clear copied from the decision time, earlier than
     the pause it names — unfinalizable until the answer is re-presented."""
-    record = _record(
-        decision="auto_accepted", completion_kind="auto_accepted", final_state="pending",
-    )
+    record = _pending_record()
     record["scope_envelope"] = dict(ENVELOPE, expected_files_touched=3)
     scope = {"max_actual_minutes": 45, "max_actual_files_touched": 5}
     record["result"].update({

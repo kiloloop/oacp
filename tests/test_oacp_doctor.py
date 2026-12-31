@@ -34,6 +34,7 @@ from oacp_doctor import (  # noqa: E402
     has_errors,
     print_json,
     print_report,
+    run_command,
     run_doctor,
     validate_autonomy_config_data,
 )
@@ -66,6 +67,13 @@ def _fake_which(available: set):
 
 
 class TestCheckEnvironment(unittest.TestCase):
+    def test_run_command_combines_both_streams_and_returns_exit_code(self):
+        code = (
+            "import sys\nprint('out', end='')\n"
+            "print('err', file=sys.stderr)\nsys.exit(3)"
+        )
+        self.assertEqual(run_command([sys.executable, "-c", code]), (3, "out\nerr"))
+
     def test_all_tools_available(self) -> None:
         runner = _fake_runner()
         which = _fake_which({"git", "python3", "gh", "ruff", "shellcheck"})
@@ -1313,59 +1321,29 @@ class TestApplyFixes(unittest.TestCase):
         ))
         return oacp_dir
 
-    def test_create_status_sets_correct_runtime(self):
-        """status.yaml created by --fix should have the agent's runtime, not 'claude'."""
-        with tempfile.TemporaryDirectory() as tmp:
-            oacp_dir = self._make_workspace(tmp, ["codex"])
-            cats = run_doctor(project="test", oacp_dir=oacp_dir)
-            fixed = apply_fixes(cats, oacp_dir, "test")
+    def _fix(self, oacp_dir):
+        categories = run_doctor(
+            project="test", oacp_dir=oacp_dir,
+            runner=_fake_runner(), which_fn=_fake_which({"git", "python3"}),
+        )
+        return apply_fixes(categories, oacp_dir, "test")
 
-            self.assertTrue(any("codex/status.yaml" in f for f in fixed))
+    def test_create_status_uses_agent_runtime(self):
+        import yaml
 
-            import yaml
-            status_file = oacp_dir / "projects" / "test" / "agents" / "codex" / "status.yaml"
-            data = yaml.safe_load(status_file.read_text())
-            self.assertEqual(data["runtime"], "codex")
-
-    def test_create_status_sets_cursor_runtime(self):
-        """Cursor is a recognized runtime when doctor creates status.yaml."""
-        with tempfile.TemporaryDirectory() as tmp:
-            oacp_dir = self._make_workspace(tmp, ["cursor"])
-            cats = run_doctor(project="test", oacp_dir=oacp_dir)
-            fixed = apply_fixes(cats, oacp_dir, "test")
-
-            self.assertTrue(any("cursor/status.yaml" in f for f in fixed))
-
-            import yaml
-            status_file = oacp_dir / "projects" / "test" / "agents" / "cursor" / "status.yaml"
-            data = yaml.safe_load(status_file.read_text())
-            self.assertEqual(data["runtime"], "cursor")
-
-    def test_create_status_unknown_runtime(self):
-        """Agents not in VALID_RUNTIMES get runtime: unknown."""
-        with tempfile.TemporaryDirectory() as tmp:
-            oacp_dir = self._make_workspace(tmp, ["iris"])
-            cats = run_doctor(project="test", oacp_dir=oacp_dir)
-            fixed = apply_fixes(cats, oacp_dir, "test")
-
-            self.assertTrue(any("iris/status.yaml" in f for f in fixed))
-
-            import yaml
-            status_file = oacp_dir / "projects" / "test" / "agents" / "iris" / "status.yaml"
-            data = yaml.safe_load(status_file.read_text())
-            self.assertEqual(data["runtime"], "unknown")
-
-    def test_create_status_claude_stays_claude(self):
-        """Claude agent gets runtime: claude (template default is correct)."""
-        with tempfile.TemporaryDirectory() as tmp:
-            oacp_dir = self._make_workspace(tmp, ["claude"])
-            cats = run_doctor(project="test", oacp_dir=oacp_dir)
-            apply_fixes(cats, oacp_dir, "test")
-
-            import yaml
-            status_file = oacp_dir / "projects" / "test" / "agents" / "claude" / "status.yaml"
-            data = yaml.safe_load(status_file.read_text())
-            self.assertEqual(data["runtime"], "claude")
+        # Realistic agent layout with a synthetic name for the unknown runtime.
+        for agent, expected in (
+            ("codex", "codex"),
+            ("cursor", "cursor"),
+            ("sample", "unknown"),
+            ("claude", "claude"),
+        ):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as tmp:
+                home = self._make_workspace(tmp, [agent])
+                fixed = self._fix(home)
+                self.assertTrue(any(f"{agent}/status.yaml" in item for item in fixed))
+                path = home / "projects" / "test" / "agents" / agent / "status.yaml"
+                self.assertEqual(yaml.safe_load(path.read_text())["runtime"], expected)
 
     def test_fix_missing_inbox(self):
         """--fix creates missing inbox directories."""
@@ -1378,8 +1356,7 @@ class TestApplyFixes(unittest.TestCase):
                 "project_name": "test", "agents": ["claude"],
             }))
 
-            cats = run_doctor(project="test", oacp_dir=oacp_dir)
-            fixed = apply_fixes(cats, oacp_dir, "test")
+            fixed = self._fix(oacp_dir)
 
             self.assertTrue(any("inbox" in f for f in fixed))
             self.assertTrue((project_dir / "agents" / "claude" / "inbox").is_dir())
@@ -1400,8 +1377,7 @@ class TestApplyFixes(unittest.TestCase):
                 "project_name": "test", "agents": ["claude"],
             }))
 
-            cats = run_doctor(project="test", oacp_dir=oacp_dir)
-            fixed = apply_fixes(cats, oacp_dir, "test")
+            fixed = self._fix(oacp_dir)
 
             self.assertTrue(any("timestamp" in f for f in fixed))
             import yaml
@@ -1413,14 +1389,8 @@ class TestApplyFixes(unittest.TestCase):
         """Running --fix twice produces no fixes on the second run."""
         with tempfile.TemporaryDirectory() as tmp:
             oacp_dir = self._make_workspace(tmp, ["codex"])
-            cats = run_doctor(project="test", oacp_dir=oacp_dir)
-            fixed1 = apply_fixes(cats, oacp_dir, "test")
-            self.assertTrue(len(fixed1) > 0)
-
-            # Second run
-            cats2 = run_doctor(project="test", oacp_dir=oacp_dir)
-            fixed2 = apply_fixes(cats2, oacp_dir, "test")
-            self.assertEqual(len(fixed2), 0)
+            self.assertTrue(self._fix(oacp_dir))
+            self.assertEqual(self._fix(oacp_dir), [])
 
 
 class TestTrustedScriptPins(unittest.TestCase):

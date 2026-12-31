@@ -48,6 +48,8 @@ class TestAddAgent(unittest.TestCase):
                 (agent_dir / "audit" / "autonomy_decisions" / ".gitkeep").exists()
             )
             self.assertTrue((agent_dir / "config.yaml").exists())
+            self.assertFalse((agent_dir / "status.yaml").exists())
+            self.assertFalse((agent_dir / "agent_card.yaml").exists())
             self.assertEqual(len(result["created_files"]), 6)
             self.assertEqual(len(result["skipped_files"]), 0)
 
@@ -75,8 +77,6 @@ class TestAddAgent(unittest.TestCase):
             # 5 gitkeeps + config.yaml + status.yaml + agent_card.yaml = 8
             self.assertEqual(len(result["created_files"]), 8)
 
-            import yaml
-
             profile = yaml.safe_load(
                 (oacp_root / "agents" / "bob" / "profile.yaml").read_text(
                     encoding="utf-8"
@@ -102,76 +102,47 @@ class TestAddAgent(unittest.TestCase):
             self.assertIn('description: "cursor agent (cursor runtime)"', card)
             self.assertNotIn("handoff_complete", card)
 
-    def test_claude_runtime_uses_truthful_status_and_complete_message_types(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            oacp_root = self._make_project(Path(tmpdir))
-            result = add_agent(
-                "demo", "claude", oacp_root=oacp_root, runtime="claude"
-            )
+    def test_runtime_status_and_supported_message_types(self) -> None:
+        # New cards keep the template order and append the missing types.
+        expected = [
+            "task_request",
+            "question",
+            "notification",
+            "handoff",
+            "review_request",
+            "review_feedback",
+            "review_lgtm",
+            "follow_up",
+            "handoff_complete",
+            "review_addressed",
+            "brainstorm_request",
+            "brainstorm_followup",
+        ]
+        for runtime, supported in (
+            ("claude", CLAUDE_SUPPORTED_MESSAGE_TYPES),
+            ("codex", CODEX_SUPPORTED_MESSAGE_TYPES),
+        ):
+            with self.subTest(runtime=runtime), tempfile.TemporaryDirectory() as tmp:
+                root = self._make_project(Path(tmp))
+                result = add_agent("demo", runtime, oacp_root=root, runtime=runtime)
+                agent = result["agent_dir"]
+                status = yaml.safe_load(
+                    (agent / "status.yaml").read_text(encoding="utf-8")
+                )
+                card = yaml.safe_load(
+                    (agent / "agent_card.yaml").read_text(encoding="utf-8")
+                )
 
-            agent_dir = result["agent_dir"]
-            status = yaml.safe_load(
-                (agent_dir / "status.yaml").read_text(encoding="utf-8")
-            )
-            card = yaml.safe_load(
-                (agent_dir / "agent_card.yaml").read_text(encoding="utf-8")
-            )
-
-            self.assertEqual(status["model"], "unknown")
-            message_types = card["protocol"]["supported_message_types"]
-            self.assertEqual(set(message_types), set(CLAUDE_SUPPORTED_MESSAGE_TYPES))
-            self.assertEqual(len(message_types), len(CLAUDE_SUPPORTED_MESSAGE_TYPES))
-
-    def test_codex_runtime_uses_truthful_status_and_complete_message_types(
-        self,
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            oacp_root = self._make_project(Path(tmpdir))
-            result = add_agent(
-                "demo", "codex", oacp_root=oacp_root, runtime="codex"
-            )
-
-            agent_dir = result["agent_dir"]
-            status = yaml.safe_load(
-                (agent_dir / "status.yaml").read_text(encoding="utf-8")
-            )
-            card = yaml.safe_load(
-                (agent_dir / "agent_card.yaml").read_text(encoding="utf-8")
-            )
-
-            self.assertEqual(status["model"], "unknown")
-            message_types = card["protocol"]["supported_message_types"]
-            self.assertEqual(set(message_types), set(CODEX_SUPPORTED_MESSAGE_TYPES))
-            self.assertEqual(len(message_types), len(CODEX_SUPPORTED_MESSAGE_TYPES))
-
-    def test_no_optional_files_without_runtime(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            oacp_root = self._make_project(Path(tmpdir))
-            result = add_agent("demo", "plain", oacp_root=oacp_root)
-
-            agent_dir = result["agent_dir"]
-            self.assertFalse((agent_dir / "status.yaml").exists())
-            self.assertFalse((agent_dir / "agent_card.yaml").exists())
-            self.assertTrue((agent_dir / "config.yaml").exists())
-            self.assertEqual(len(result["created_files"]), 6)
+                self.assertEqual(status["model"], "unknown")
+                self.assertEqual(card["protocol"]["supported_message_types"], expected)
+                self.assertCountEqual(expected, supported)
 
     def test_rejects_invalid_agent_name(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            oacp_root = self._make_project(Path(tmpdir))
-            with self.assertRaises(ValueError):
-                add_agent("demo", "bad/name", oacp_root=oacp_root)
-
-    def test_rejects_dot_and_dotdot_agent_names(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            oacp_root = self._make_project(Path(tmpdir))
-            with self.assertRaises(ValueError):
-                add_agent("demo", ".", oacp_root=oacp_root)
-            with self.assertRaises(ValueError):
-                add_agent("demo", "..", oacp_root=oacp_root)
-            with self.assertRaises(ValueError):
-                add_agent("demo", ".hidden", oacp_root=oacp_root)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_project(Path(tmp))
+            for name in ("bad/name", ".", "..", ".hidden"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    add_agent("demo", name, oacp_root=root)
 
     def test_rejects_invalid_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -209,8 +180,6 @@ class TestAddAgent(unittest.TestCase):
             self.assertEqual(result2["registry_update"]["action"], "unchanged")
 
     def test_registry_update_preserves_hand_edited_identity(self) -> None:
-        import yaml
-
         with tempfile.TemporaryDirectory() as tmpdir:
             oacp_root = self._make_project(Path(tmpdir))
             profile_path = oacp_root / "agents" / "alice" / "profile.yaml"
@@ -289,8 +258,6 @@ class TestAddAgent(unittest.TestCase):
 
     def test_populates_card_from_global_profile(self) -> None:
         """Verify add-agent uses global profile for description/model defaults."""
-        import yaml
-
         with tempfile.TemporaryDirectory() as tmpdir:
             oacp_root = self._make_project(Path(tmpdir))
             # Create a global profile

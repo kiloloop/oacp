@@ -37,12 +37,17 @@ import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from _oacp_constants import (
     ALL_RUNTIMES,
     CANONICAL_CAPABILITIES,
-    REPO_SLUG_RE,
+    AUTONOMY_EXTERNAL_SIDE_EFFECT_ACTIONS,
+    NUMERIC_THRESHOLD_KEYS,
+    POLICY_THRESHOLD_KEYS,
+    VALID_AUTONOMY_MODES,
+    continuation_grant_config_errors,
+    private_review_config_errors,
     existing_agent_names,
     validate_project_name,
     _copy_file_access,
@@ -63,21 +68,6 @@ MEMORY_TOOL_DISTRIBUTION = "agent-memory-cli"
 
 VALID_RUNTIMES = set(ALL_RUNTIMES)
 VALID_STATUSES = {"available", "busy", "offline"}
-VALID_AUTONOMY_MODES = {"always_pause", "auto_review"}
-AUTONOMY_THRESHOLD_NUMERIC_KEYS = {
-    "max_estimated_minutes",
-    "max_expected_files_touched",
-}
-AUTONOMY_THRESHOLD_POLICY_KEYS = {
-    "destructive_ops",
-    "external_side_effects",
-    "auth_config_or_secrets",
-    "dependency_changes",
-    "public_visibility",
-    "git_push_or_deploy",
-}
-AUTONOMY_POLICY_ACTIONS = {"pause"}
-AUTONOMY_EXTERNAL_SIDE_EFFECT_ACTIONS = {"pause", "allow_pr_artifacts", "allow"}
 # Findings that only say what an older version did not record or named
 # differently: counted, not warned about. A lost human decision
 # (admission_outcome_replaced_by_checkpoint_clear) is not one of them.
@@ -132,12 +122,18 @@ class DoctorCategory:
     name: str
     results: List[DoctorResult] = field(default_factory=list)
 
+    def add_check(
+        self, name: str, severity: Severity, detail: str, *,
+        fix_hint: str = "", fixable: str = "",
+    ) -> None:
+        """Use the check's name as its display label."""
+        self.results.append(DoctorResult(
+            name, severity, f"{name} — {detail}", fix_hint=fix_hint, fixable=fixable,
+        ))
+
     @property
     def worst_severity(self) -> Severity:
-        if not self.results:
-            return Severity.ok
-        priority = [Severity.error, Severity.warn, Severity.skip, Severity.ok]
-        for sev in priority:
+        for sev in (Severity.error, Severity.warn, Severity.skip):
             if any(r.severity == sev for r in self.results):
                 return sev
         return Severity.ok
@@ -213,78 +209,38 @@ def check_environment(
     """Check required and optional CLI tools."""
     cat = DoctorCategory(name="Environment")
 
-    # Required tools
-    for tool in ("git", "python3"):
-        path = which_fn(tool)
-        if path is None:
-            cat.results.append(DoctorResult(
-                name=tool,
-                severity=Severity.error,
-                message=f"{tool} — not found",
-                fix_hint=f"Install {tool} and ensure it is on PATH",
-            ))
-        else:
-            version = _get_version(tool, runner) or "installed"
-            cat.results.append(DoctorResult(
-                name=tool,
-                severity=Severity.ok,
-                message=f"{tool} — {version}",
-            ))
-
-    # Optional tools
-    for tool, install_hint in [
+    for tool, install_hint in (
+        ("git", None),
+        ("python3", None),
         ("gh", "https://cli.github.com"),
         ("ruff", "pip install ruff"),
         ("shellcheck", "brew install shellcheck"),
-    ]:
-        path = which_fn(tool)
-        if path is None:
-            cat.results.append(DoctorResult(
-                name=tool,
-                severity=Severity.skip,
-                message=f"{tool} — not installed (optional)",
-                fix_hint=f"Install: {install_hint}",
-            ))
-        else:
+        (MEMORY_TOOL, f"pip install {MEMORY_TOOL_DISTRIBUTION}"),
+    ):
+        if which_fn(tool) is not None:
             version = _get_version(tool, runner) or "installed"
-            cat.results.append(DoctorResult(
-                name=tool,
-                severity=Severity.ok,
-                message=f"{tool} — {version}",
-            ))
+            if tool == MEMORY_TOOL:
+                version += f" (run {tool} doctor)"
+            cat.add_check(tool, Severity.ok, version)
+        elif install_hint is None:
+            cat.add_check(
+                tool, Severity.error, "not found",
+                fix_hint=f"Install {tool} and ensure it is on PATH",
+            )
+        else:
+            optional = "" if tool == MEMORY_TOOL else " (optional)"
+            cat.add_check(
+                tool, Severity.skip, f"not installed{optional}",
+                fix_hint=f"Install: {install_hint}",
+            )
 
-    # The memory tool (one row; `agent-memory doctor` checks the home itself)
-    path = which_fn(MEMORY_TOOL)
-    if path is None:
-        cat.results.append(DoctorResult(
-            name=MEMORY_TOOL,
-            severity=Severity.skip,
-            message=f"{MEMORY_TOOL} — not installed",
-            fix_hint=f"Install: pip install {MEMORY_TOOL_DISTRIBUTION}",
-        ))
-    else:
-        version = _get_version(MEMORY_TOOL, runner) or "installed"
-        cat.results.append(DoctorResult(
-            name=MEMORY_TOOL,
-            severity=Severity.ok,
-            message=f"{MEMORY_TOOL} — {version} (run {MEMORY_TOOL} doctor)",
-        ))
-
-    # pyyaml
-    yaml_mod = _try_yaml_import()
-    if yaml_mod is None:
-        cat.results.append(DoctorResult(
-            name="pyyaml",
-            severity=Severity.warn,
-            message="pyyaml — not importable (optional; needed for YAML validation)",
+    if _try_yaml_import() is None:
+        cat.add_check(
+            "pyyaml", Severity.warn, "not importable (optional; needed for YAML validation)",
             fix_hint="Install: pip install pyyaml",
-        ))
+        )
     else:
-        cat.results.append(DoctorResult(
-            name="pyyaml",
-            severity=Severity.ok,
-            message="pyyaml — available",
-        ))
+        cat.add_check("pyyaml", Severity.ok, "available")
 
     return cat
 
@@ -298,29 +254,21 @@ def check_workspace(project_dir: Path) -> DoctorCategory:
 
     ws_file = project_dir / "workspace.json"
     if not ws_file.is_file():
-        cat.results.append(DoctorResult(
-            name="workspace.json",
-            severity=Severity.error,
-            message="workspace.json — not found",
+        cat.add_check(
+            "workspace.json", Severity.error, "not found",
             fix_hint="Init is create-only; inspect and repair this root, or move it aside before re-initializing.",
-        ))
+        )
     else:
         try:
             data = json.loads(ws_file.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("root must be a JSON object")
-            cat.results.append(DoctorResult(
-                name="workspace.json",
-                severity=Severity.ok,
-                message="workspace.json — valid",
-            ))
-        except (json.JSONDecodeError, ValueError) as exc:
-            cat.results.append(DoctorResult(
-                name="workspace.json",
-                severity=Severity.error,
-                message=f"workspace.json — invalid: {exc}",
+            cat.add_check("workspace.json", Severity.ok, "valid")
+        except ValueError as exc:
+            cat.add_check(
+                "workspace.json", Severity.error, f"invalid: {exc}",
                 fix_hint="Fix JSON syntax in workspace.json",
-            ))
+            )
 
     agents_dir = project_dir / "agents"
     agents = existing_agent_names(project_dir)
@@ -396,46 +344,27 @@ def check_inbox_health(
     for agent_dir in sorted(agents_dir.iterdir()):
         if not is_agent_dir(agent_dir):
             continue
-        agent_name = agent_dir.name
+        label = f"{agent_dir.name}/inbox"
         inbox_dir = agent_dir / "inbox"
         if not inbox_dir.is_dir():
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/inbox",
-                severity=Severity.warn,
-                message=f"{agent_name}/inbox — directory missing",
+            cat.add_check(
+                label, Severity.warn, "directory missing",
                 fix_hint=f"mkdir -p {inbox_dir}",
                 fixable="mkdir_inbox",
-            ))
+            )
             continue
 
         count, oldest = _count_inbox_messages(inbox_dir)
-        if count == 0:
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/inbox",
-                severity=Severity.ok,
-                message=f"{agent_name}/inbox — empty",
-            ))
-        elif oldest is not None:
+        summary = f"{count} message(s)" if count else "empty"
+        if oldest is not None:
             age_hours = (now - oldest).total_seconds() / 3600
             if age_hours > STALE_INBOX_HOURS:
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/inbox",
-                    severity=Severity.warn,
-                    message=f"{agent_name}/inbox — {count} message(s), oldest {int(age_hours)}h stale",
+                cat.add_check(
+                    label, Severity.warn, f"{summary}, oldest {int(age_hours)}h stale",
                     fix_hint="Process or archive stale inbox messages",
-                ))
-            else:
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/inbox",
-                    severity=Severity.ok,
-                    message=f"{agent_name}/inbox — {count} message(s)",
-                ))
-        else:
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/inbox",
-                severity=Severity.ok,
-                message=f"{agent_name}/inbox — {count} message(s)",
-            ))
+                )
+                continue
+        cat.add_check(label, Severity.ok, summary)
 
     return cat
 
@@ -450,9 +379,7 @@ def check_schemas(
     """Validate YAML files in packets/ and status.yaml files."""
     cat = DoctorCategory(name="Schemas")
 
-    loader = yaml_loader
-    if loader is None:
-        loader = _bounded_loader()
+    loader = _bounded_loader() if yaml_loader is None else yaml_loader
 
     if loader is None:
         cat.results.append(DoctorResult(
@@ -505,23 +432,15 @@ def check_schemas(
                 data = loader(read_status_bounded(status_file))
                 errs = _validate_status_data(data, agent_name)
                 if errs:
-                    cat.results.append(DoctorResult(
-                        name=f"{agent_name}/status.yaml",
-                        severity=Severity.error,
-                        message=f"{agent_name}/status.yaml — {'; '.join(errs)}",
-                    ))
+                    cat.add_check(
+                        f"{agent_name}/status.yaml", Severity.error, "; ".join(errs),
+                    )
                 else:
-                    cat.results.append(DoctorResult(
-                        name=f"{agent_name}/status.yaml",
-                        severity=Severity.ok,
-                        message=f"{agent_name}/status.yaml — valid",
-                    ))
+                    cat.add_check(f"{agent_name}/status.yaml", Severity.ok, "valid")
             except Exception as exc:
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/status.yaml",
-                    severity=Severity.error,
-                    message=f"{agent_name}/status.yaml — parse error: {exc}",
-                ))
+                cat.add_check(
+                    f"{agent_name}/status.yaml", Severity.error, f"parse error: {exc}",
+                )
 
     return cat
 
@@ -605,7 +524,7 @@ def validate_autonomy_config_data(data: Any) -> List[str]:
     elif not isinstance(thresholds, dict):
         errors.append("autonomy.auto_review_thresholds must be a mapping")
     else:
-        for key in sorted(AUTONOMY_THRESHOLD_NUMERIC_KEYS):
+        for key in sorted(NUMERIC_THRESHOLD_KEYS):
             value = thresholds.get(key)
             if value is None:
                 errors.append(f"autonomy.auto_review_thresholds.{key} is required")
@@ -614,7 +533,7 @@ def validate_autonomy_config_data(data: Any) -> List[str]:
                 errors.append(
                     f"autonomy.auto_review_thresholds.{key} must be a non-negative integer"
                 )
-        for key in sorted(AUTONOMY_THRESHOLD_POLICY_KEYS):
+        for key in sorted(POLICY_THRESHOLD_KEYS):
             value = thresholds.get(key)
             if value is None:
                 errors.append(f"autonomy.auto_review_thresholds.{key} is required")
@@ -622,7 +541,7 @@ def validate_autonomy_config_data(data: Any) -> List[str]:
             allowed = (
                 AUTONOMY_EXTERNAL_SIDE_EFFECT_ACTIONS
                 if key == "external_side_effects"
-                else AUTONOMY_POLICY_ACTIONS
+                else {"pause"}
             )
             if str(value) not in allowed:
                 errors.append(
@@ -653,31 +572,8 @@ def validate_autonomy_config_data(data: Any) -> List[str]:
             "autonomy.trusted_senders is not supported; sender trust is messenger-bound"
         )
 
-    if not isinstance(autonomy.get("allow_private_reviews", False), bool):
-        errors.append("autonomy.allow_private_reviews must be a boolean")
-
-    private_repos = autonomy.get("private_repo_allowlist", [])
-    if private_repos is None:
-        private_repos = []
-    if not isinstance(private_repos, list):
-        errors.append("autonomy.private_repo_allowlist must be a list")
-    else:
-        for repo in private_repos:
-            if not isinstance(repo, str) or not REPO_SLUG_RE.fullmatch(repo):
-                errors.append(
-                    "autonomy.private_repo_allowlist entries must use owner/repo"
-                )
-
-    continuation_grants = autonomy.get("continuation_grants", {})
-    if continuation_grants is None:
-        continuation_grants = {}
-    if not isinstance(continuation_grants, dict):
-        errors.append("autonomy.continuation_grants must be a mapping")
-    else:
-        enabled = continuation_grants.get("enabled", False)
-        if not isinstance(enabled, bool):
-            errors.append("autonomy.continuation_grants.enabled must be a boolean")
-
+    errors.extend(private_review_config_errors(autonomy))
+    errors.extend(continuation_grant_config_errors(autonomy))
     return errors
 
 
@@ -782,19 +678,141 @@ def _policy_file_exists(project_dir: Path, policy_path: str) -> bool:
     )
 
 
+def _policy_auth_results(project_dir: Path, agent_dir: Path) -> Iterator[DoctorResult]:
+    """Diagnose the policy files that receiver loaders enforce."""
+    try:
+        import policy_signing
+    except ImportError:  # pragma: no cover - packaging guard
+        return
+
+    agent_name = agent_dir.name
+    for target, kind in (
+        (agent_dir / "config.yaml", policy_signing.POLICY_KIND_RECEIVER_CONFIG),
+        (agent_dir / "trust" / "allowed_signers.yaml", policy_signing.POLICY_KIND_ALLOWED_SIGNERS),
+    ):
+        if not target.is_file():
+            continue
+        rel = f"{agent_name}/{target.relative_to(agent_dir)}"
+        name = f"{rel}:policy-auth"
+        try:
+            auth = policy_signing.verify_policy_file(
+                target, project_dir.parent.parent, receiver=agent_name, kind=kind,
+            )
+        except Exception as exc:
+            yield DoctorResult(name, Severity.error, f"{rel} — policy authorization check failed: {exc}")
+            continue
+
+        status = auth["status"]
+        if status == policy_signing.POLICY_STATUS_VERIFIED:
+            yield DoctorResult(
+                name, Severity.ok, f"{rel} — policy signature verified (signer {auth['signer_agent']})",
+            )
+        elif status == policy_signing.POLICY_STATUS_INVALID:
+            yield DoctorResult(
+                name, Severity.error,
+                f"{rel} — policy signature INVALID ({auth['reason']}); loaders fail closed",
+                fix_hint=f"oacp trust sign-policy --project {project_dir.name} --agent {agent_name}",
+            )
+        elif status == policy_signing.POLICY_STATUS_UNSUPPORTED:
+            yield DoctorResult(
+                name, Severity.warn,
+                f"{rel} — policy signature present but unverifiable (cryptography unavailable)",
+                fix_hint="Install: pip install 'oacp-cli[crypto]'",
+            )
+        else:
+            yield DoctorResult(name, Severity.ok, f"{rel} — unsigned (bootstrap state)")
+
+
+def _audit_integrity_results(agent_name: str, audit_dir: Path) -> Iterator[DoctorResult]:
+    """Summarize the finalizer's integrity sweep without modifying records."""
+    try:
+        import finalize_autonomy_record
+    except ImportError:  # pragma: no cover - packaging guard
+        return
+    if not audit_dir.is_dir():
+        return
+
+    report = finalize_autonomy_record.sweep_audit_dir(audit_dir)
+    record_count = len(report["records"])
+    error_files: List[str] = []
+    advisory_files: List[str] = []
+    # Count harmless history once per code per record, separately from defects.
+    harmless: Dict[str, int] = {}
+    for name, findings in sorted(report["records"].items()):
+        for code in {f["code"] for f in findings} & HARMLESS_AUDIT_ADVISORIES:
+            harmless[code] = harmless.get(code, 0) + 1
+        severities = {
+            finding["severity"]
+            for finding in findings
+            if finding["code"] not in HARMLESS_AUDIT_ADVISORIES
+        }
+        if "error" in severities:
+            error_files.append(name)
+        elif "advisory" in severities:
+            advisory_files.append(name)
+
+    label = f"{agent_name}/autonomy audit"
+    if error_files:
+        yield DoctorResult(
+            f"{agent_name}/autonomy-audit-integrity", Severity.error,
+            f"{label} — {len(error_files)}/{record_count} record(s) with "
+            f"integrity errors: {_summarize_paths(error_files)}",
+            fix_hint=(
+                "oacp autonomy finalize <record> --validate [--sweep] to list findings; "
+                "close stale or off-vocabulary records via supersession"
+            ),
+        )
+    else:
+        yield DoctorResult(
+            f"{agent_name}/autonomy-audit-integrity", Severity.ok,
+            f"{label} — {record_count} record(s) validated, no integrity errors",
+        )
+
+    duplicates = report["duplicate_groups"]
+    if duplicates:
+        grouped = [
+            f"{group['message_id']} ({len(group['files'])} live)"
+            for group in duplicates
+        ]
+        yield DoctorResult(
+            f"{agent_name}/autonomy-audit-duplicates", Severity.error,
+            f"{label} — duplicate live evaluation(s): {_summarize_paths(grouped)}",
+            fix_hint=(
+                "oacp autonomy finalize <stale record> --final-state superseded "
+                "--superseded-by <live evaluation_id>"
+            ),
+        )
+    elif record_count:
+        yield DoctorResult(
+            f"{agent_name}/autonomy-audit-duplicates", Severity.ok,
+            f"{label} — one live evaluation per message",
+        )
+    if advisory_files:
+        yield DoctorResult(
+            f"{agent_name}/autonomy-audit-advisories", Severity.warn,
+            f"{label} — {len(advisory_files)} record(s) with advisory "
+            f"findings: {_summarize_paths(advisory_files)}",
+        )
+    for code, record_total in sorted(harmless.items()):
+        yield DoctorResult(
+            f"{agent_name}/autonomy-audit-legacy-advisories", Severity.ok,
+            f"{label} — {record_total} legacy record(s) with {code} (harmless history, never rewritten)",
+        )
+
+
 def check_autonomy(
     project_dir: Path,
     yaml_loader: Optional[Any] = None,
 ) -> DoctorCategory:
     """Validate receiver autonomy config and audit paths."""
+    import policy_signing
+
     cat = DoctorCategory(name="Autonomy")
     agents_dir = project_dir / "agents"
     if not agents_dir.is_dir():
         return cat
 
-    loader = yaml_loader
-    if loader is None:
-        loader = _bounded_loader()
+    loader = _bounded_loader() if yaml_loader is None else yaml_loader
 
     for agent_dir in sorted(agents_dir.iterdir()):
         if not is_agent_dir(agent_dir):
@@ -802,33 +820,31 @@ def check_autonomy(
         agent_name = agent_dir.name
         audit_dir = agent_dir / "audit" / "autonomy_decisions"
         if audit_dir.is_dir():
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/audit/autonomy_decisions",
-                severity=Severity.ok,
-                message=f"{agent_name}/audit/autonomy_decisions — present",
-            ))
+            cat.add_check(
+                f"{agent_name}/audit/autonomy_decisions", Severity.ok, "present",
+            )
         else:
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/audit/autonomy_decisions",
-                severity=Severity.warn,
-                message=f"{agent_name}/audit/autonomy_decisions — missing",
+            cat.add_check(
+                f"{agent_name}/audit/autonomy_decisions", Severity.warn, "missing",
                 fix_hint=f"mkdir -p {audit_dir}",
-            ))
+            )
 
         config_file = agent_dir / "config.yaml"
         if not config_file.is_file():
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/config.yaml",
-                severity=Severity.ok,
-                message=f"{agent_name}/config.yaml — absent; defaults to always_pause",
-            ))
+            severity, message = Severity.ok, "absent; defaults to always_pause"
+            try:
+                policy_signing.require_absence_authorized(
+                    config_file, project_dir.parent.parent, receiver=agent_name,
+                    kind=policy_signing.POLICY_KIND_RECEIVER_CONFIG, project=project_dir.name)
+            except policy_signing.PolicyAuthError as exc:
+                severity = Severity.error
+                message = f"{exc}; until then, {agent_name}'s inbox holds every message"
+            cat.add_check(f"{agent_name}/config.yaml", severity, message)
         elif loader is None:
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/config.yaml",
-                severity=Severity.skip,
-                message=f"{agent_name}/config.yaml — validation skipped; pyyaml not available",
+            cat.add_check(
+                f"{agent_name}/config.yaml", Severity.skip, "validation skipped; pyyaml not available",
                 fix_hint="Install: pip install pyyaml",
-            ))
+            )
         else:
             try:
                 data = loader(config_file.read_text(encoding="utf-8"))
@@ -836,98 +852,19 @@ def check_autonomy(
             except Exception as exc:
                 errs = [f"parse error: {exc}"]
             if errs:
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/config.yaml",
-                    severity=Severity.error,
-                    message=f"{agent_name}/config.yaml — {'; '.join(errs)}",
-                ))
+                cat.add_check(
+                    f"{agent_name}/config.yaml", Severity.error, "; ".join(errs),
+                )
             else:
                 autonomy_suffix = (
                     "; autonomy absent, defaults to always_pause"
                     if isinstance(data, dict) and "autonomy" not in data
                     else ""
                 )
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/config.yaml",
-                    severity=Severity.ok,
-                    message=(
-                        f"{agent_name}/config.yaml — valid{autonomy_suffix}"
-                    ),
-                ))
+                cat.add_check(f"{agent_name}/config.yaml", Severity.ok, f"valid{autonomy_suffix}")
                 cat.results.extend(_trusted_script_results(project_dir.name, agent_name, data))
 
-        # Policy-file authorization status: doctor diagnoses, the
-        # authorized loaders are the enforcement. An invalid signature is
-        # an error here because every consumer will fail closed on it.
-        try:
-            import policy_signing
-        except ImportError:  # pragma: no cover - packaging guard
-            policy_signing = None  # type: ignore[assignment]
-        if policy_signing is not None:
-            policy_targets = (
-                (config_file, policy_signing.POLICY_KIND_RECEIVER_CONFIG),
-                (
-                    agent_dir / "trust" / "allowed_signers.yaml",
-                    policy_signing.POLICY_KIND_ALLOWED_SIGNERS,
-                ),
-            )
-            for target, kind in policy_targets:
-                if not target.is_file():
-                    continue
-                rel = f"{agent_name}/{target.relative_to(agent_dir)}"
-                try:
-                    auth = policy_signing.verify_policy_file(
-                        target,
-                        project_dir.parent.parent,
-                        receiver=agent_name,
-                        kind=kind,
-                    )
-                except Exception as exc:
-                    cat.results.append(DoctorResult(
-                        name=f"{rel}:policy-auth",
-                        severity=Severity.error,
-                        message=f"{rel} — policy authorization check failed: {exc}",
-                    ))
-                    continue
-                status = auth["status"]
-                if status == policy_signing.POLICY_STATUS_VERIFIED:
-                    cat.results.append(DoctorResult(
-                        name=f"{rel}:policy-auth",
-                        severity=Severity.ok,
-                        message=(
-                            f"{rel} — policy signature verified "
-                            f"(signer {auth['signer_agent']})"
-                        ),
-                    ))
-                elif status == policy_signing.POLICY_STATUS_INVALID:
-                    cat.results.append(DoctorResult(
-                        name=f"{rel}:policy-auth",
-                        severity=Severity.error,
-                        message=(
-                            f"{rel} — policy signature INVALID "
-                            f"({auth['reason']}); loaders fail closed"
-                        ),
-                        fix_hint=(
-                            f"oacp trust sign-policy --project {project_dir.name} "
-                            f"--agent {agent_name}"
-                        ),
-                    ))
-                elif status == policy_signing.POLICY_STATUS_UNSUPPORTED:
-                    cat.results.append(DoctorResult(
-                        name=f"{rel}:policy-auth",
-                        severity=Severity.warn,
-                        message=(
-                            f"{rel} — policy signature present but "
-                            "unverifiable (cryptography unavailable)"
-                        ),
-                        fix_hint="Install: pip install 'oacp-cli[crypto]'",
-                    ))
-                else:
-                    cat.results.append(DoctorResult(
-                        name=f"{rel}:policy-auth",
-                        severity=Severity.ok,
-                        message=f"{rel} — unsigned (bootstrap state)",
-                    ))
+        cat.results.extend(_policy_auth_results(project_dir, agent_dir))
 
         orphaned: List[str] = []
         if audit_dir.is_dir() and loader is not None:
@@ -959,105 +896,7 @@ def check_autonomy(
                 message=f"{agent_name}/autonomy audit — no orphaned policy refs",
             ))
 
-        # Audit-record integrity sweep: off-enum vocabulary, duplicate live
-        # evaluations, paused-terminal shapes, and malformed human-outcome
-        # blocks. Doctor diagnoses; the finalizer is the enforcement.
-        try:
-            import finalize_autonomy_record
-        except ImportError:  # pragma: no cover - packaging guard
-            finalize_autonomy_record = None  # type: ignore[assignment]
-        if finalize_autonomy_record is not None and audit_dir.is_dir():
-            report = finalize_autonomy_record.sweep_audit_dir(audit_dir)
-            record_count = len(report["records"])
-            error_files: List[str] = []
-            advisory_files: List[str] = []
-            # Harmless history is reported once per code below; a record
-            # carrying only that stays out of the per-record advisory row so
-            # real defects are not buried.
-            harmless: Dict[str, int] = {}
-            for name, findings in sorted(report["records"].items()):
-                for code in {f["code"] for f in findings} & HARMLESS_AUDIT_ADVISORIES:
-                    harmless[code] = harmless.get(code, 0) + 1
-                severities = {
-                    finding["severity"]
-                    for finding in findings
-                    if finding["code"] not in HARMLESS_AUDIT_ADVISORIES
-                }
-                if "error" in severities:
-                    error_files.append(name)
-                elif "advisory" in severities:
-                    advisory_files.append(name)
-            if error_files:
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/autonomy-audit-integrity",
-                    severity=Severity.error,
-                    message=(
-                        f"{agent_name}/autonomy audit — "
-                        f"{len(error_files)}/{record_count} record(s) with "
-                        f"integrity errors: {_summarize_paths(error_files)}"
-                    ),
-                    fix_hint=(
-                        "oacp autonomy finalize <record> --validate "
-                        "[--sweep] to list findings; close stale or "
-                        "off-vocabulary records via supersession"
-                    ),
-                ))
-            else:
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/autonomy-audit-integrity",
-                    severity=Severity.ok,
-                    message=(
-                        f"{agent_name}/autonomy audit — {record_count} "
-                        "record(s) validated, no integrity errors"
-                    ),
-                ))
-            duplicates = report["duplicate_groups"]
-            if duplicates:
-                grouped = [
-                    f"{group['message_id']} ({len(group['files'])} live)"
-                    for group in duplicates
-                ]
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/autonomy-audit-duplicates",
-                    severity=Severity.error,
-                    message=(
-                        f"{agent_name}/autonomy audit — duplicate live "
-                        f"evaluation(s): {_summarize_paths(grouped)}"
-                    ),
-                    fix_hint=(
-                        "oacp autonomy finalize <stale record> "
-                        "--final-state superseded --superseded-by <live "
-                        "evaluation_id>"
-                    ),
-                ))
-            elif record_count:
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/autonomy-audit-duplicates",
-                    severity=Severity.ok,
-                    message=(
-                        f"{agent_name}/autonomy audit — one live evaluation "
-                        "per message"
-                    ),
-                ))
-            if advisory_files:
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/autonomy-audit-advisories",
-                    severity=Severity.warn,
-                    message=(
-                        f"{agent_name}/autonomy audit — "
-                        f"{len(advisory_files)} record(s) with advisory "
-                        f"findings: {_summarize_paths(advisory_files)}"
-                    ),
-                ))
-            for code, record_total in sorted(harmless.items()):
-                cat.results.append(DoctorResult(
-                    name=f"{agent_name}/autonomy-audit-legacy-advisories",
-                    severity=Severity.ok,
-                    message=(
-                        f"{agent_name}/autonomy audit — {record_total} legacy "
-                        f"record(s) with {code} (harmless history, never rewritten)"
-                    ),
-                ))
+        cat.results.extend(_audit_integrity_results(agent_name, audit_dir))
 
     return cat
 
@@ -1080,9 +919,7 @@ def check_agent_registry(
         ))
         return cat
 
-    loader = yaml_loader
-    if loader is None:
-        loader = _bounded_loader()
+    loader = _bounded_loader() if yaml_loader is None else yaml_loader
     if loader is None:
         cat.results.append(DoctorResult(
             name="registry",
@@ -1092,39 +929,29 @@ def check_agent_registry(
         ))
         return cat
 
-    missing_count = 0
     for agent_name, expected_projects in memberships.items():
         profile_path = oacp_dir / "agents" / agent_name / "profile.yaml"
         if not profile_path.is_file():
-            missing_count += 1
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/profile.yaml",
-                severity=Severity.warn,
-                message=(
-                    f"{agent_name}/profile.yaml — missing from instance registry "
-                    f"({len(expected_projects)} project membership(s))"
-                ),
+            cat.add_check(
+                f"{agent_name}/profile.yaml", Severity.warn,
+                f"missing from instance registry ({len(expected_projects)} project membership(s))",
                 fix_hint="Run: oacp agent sync",
-            ))
+            )
             continue
 
         try:
             data = loader(profile_path.read_text(encoding="utf-8"))
         except Exception as exc:
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/profile.yaml",
-                severity=Severity.error,
-                message=f"{agent_name}/profile.yaml — invalid YAML: {exc}",
+            cat.add_check(
+                f"{agent_name}/profile.yaml", Severity.error, f"invalid YAML: {exc}",
                 fix_hint="Repair the profile; doctor will not overwrite identity fields",
-            ))
+            )
             continue
         if not isinstance(data, dict):
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/profile.yaml",
-                severity=Severity.error,
-                message=f"{agent_name}/profile.yaml — top level must be a mapping",
+            cat.add_check(
+                f"{agent_name}/profile.yaml", Severity.error, "top level must be a mapping",
                 fix_hint="Repair the profile; doctor will not overwrite identity fields",
-            ))
+            )
             continue
 
         registered = data.get("projects")
@@ -1143,7 +970,6 @@ def check_agent_registry(
             project for project in expected_projects if project not in registered
         ]
         if missing_projects:
-            missing_count += 1
             cat.results.append(DoctorResult(
                 name=f"{agent_name}/projects",
                 severity=Severity.warn,
@@ -1154,9 +980,7 @@ def check_agent_registry(
                 fix_hint="Run: oacp agent sync",
             ))
 
-    if missing_count == 0 and not any(
-        result.severity == Severity.error for result in cat.results
-    ):
+    if not cat.results:
         cat.results.append(DoctorResult(
             name="registry",
             severity=Severity.ok,
@@ -1193,9 +1017,7 @@ def check_agent_status(
 
     now = now_fn() if now_fn is not None else dt.datetime.now(dt.timezone.utc)
 
-    loader = yaml_loader
-    if loader is None:
-        loader = _bounded_loader()
+    loader = _bounded_loader() if yaml_loader is None else yaml_loader
 
     for agent_dir in sorted(agents_dir.iterdir()):
         if not is_agent_dir(agent_dir):
@@ -1204,60 +1026,43 @@ def check_agent_status(
         status_file = agent_dir / "status.yaml"
 
         if not status_file.is_file():
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/status.yaml",
-                severity=Severity.warn,
-                message=f"{agent_name}/status.yaml — not found",
+            cat.add_check(
+                f"{agent_name}/status.yaml", Severity.warn, "not found",
                 fix_hint="Create status.yaml from templates/agent_status.template.yaml",
                 fixable="create_status",
-            ))
+            )
             continue
 
         if _is_empty_file(status_file):
-            cat.results.append(DoctorResult(
-                name=f"{agent_name}/status.yaml",
-                severity=Severity.warn,
-                message=f"{agent_name}/status.yaml — empty",
+            cat.add_check(
+                f"{agent_name}/status.yaml", Severity.warn, "empty",
                 fix_hint=(
                     "An interrupted write can leave it like this. Recreate it: "
                     + shlex.join(["oacp", "doctor", "--project", project_dir.name, "--fix"])
                 ),
                 fixable="create_status",
-            ))
+            )
             continue
 
-        # Check staleness via updated_at field
+        # Schema errors are reported by check_schemas.
+        age_hours = None
         if loader is not None:
             try:
                 data = loader(read_status_bounded(status_file))
-                if isinstance(data, dict):
-                    updated_at = data.get("updated_at")
-                    if updated_at:
-                        ts = _parse_utc(updated_at)
-                        age_hours = (now - ts).total_seconds() / 3600
-                        if age_hours > STALE_STATUS_HOURS:
-                            cat.results.append(DoctorResult(
-                                name=f"{agent_name}/status.yaml",
-                                severity=Severity.warn,
-                                message=(
-                                    f"{agent_name}/status.yaml — stale "
-                                    f"(updated {int(age_hours)}h ago)"
-                                ),
-                                fix_hint=(
-                                    "Normal when the agent is idle or doesn't "
-                                    "keep this file"
-                                ),
-                                fixable="update_status",
-                            ))
-                            continue
+                if isinstance(data, dict) and data.get("updated_at"):
+                    updated = _parse_utc(data["updated_at"])
+                    age_hours = (now - updated).total_seconds() / 3600
             except Exception:
-                pass  # Schema errors caught in check_schemas
-
-        cat.results.append(DoctorResult(
-            name=f"{agent_name}/status.yaml",
-            severity=Severity.ok,
-            message=f"{agent_name}/status.yaml — present",
-        ))
+                pass
+        if age_hours is not None and age_hours > STALE_STATUS_HOURS:
+            cat.add_check(
+                f"{agent_name}/status.yaml", Severity.warn,
+                f"stale (updated {int(age_hours)}h ago)",
+                fix_hint="Normal when the agent is idle or doesn't keep this file",
+                fixable="update_status",
+            )
+        else:
+            cat.add_check(f"{agent_name}/status.yaml", Severity.ok, "present")
 
     return cat
 
@@ -1271,9 +1076,7 @@ def _configured_enforce_receivers(
     yaml_loader: Optional[Any] = None,
 ) -> List[str]:
     """Return receivers that explicitly configure signing enforcement."""
-    loader = yaml_loader
-    if loader is None:
-        loader = _bounded_loader()
+    loader = _bounded_loader() if yaml_loader is None else yaml_loader
     if loader is None:
         return []
 
@@ -1321,6 +1124,33 @@ def _configured_enforce_receivers(
     return receivers
 
 
+def _unsigned_senders(project_dir: Path) -> Dict[str, bool]:
+    """Agents whose readable config does not sign what they send.
+
+    The value says whether that is their own `signing:` block's doing, which
+    `oacp trust bootstrap` keeps as it is.
+    """
+    from policy_signing import POLICY_KIND_RECEIVER_CONFIG, load_authorized_policy
+    from send_inbox_message import signing_settings
+
+    senders: Dict[str, bool] = {}
+    for agent in existing_agent_names(project_dir):
+        # The same dormant-stub rule as pin completeness: no config, no profile.
+        path = project_dir / "agents" / agent / "config.yaml"
+        if not path.is_file():
+            continue
+        try:
+            config, _auth, _raw = load_authorized_policy(
+                path, project_dir.parent.parent, receiver=agent,
+                kind=POLICY_KIND_RECEIVER_CONFIG, project=project_dir.name)
+            signs = signing_settings(config, path).get("sign_messages", False)
+        except ValueError:
+            continue  # The policy-auth and config rows report this file.
+        if not signs:
+            senders[agent] = "signing" in config
+    return senders
+
+
 def _trust_completeness(project_dir: Path) -> Optional[Dict[str, Any]]:
     """Count both gap directions for every locally profiled receiver."""
     try:
@@ -1331,6 +1161,7 @@ def _trust_completeness(project_dir: Path) -> Optional[Dict[str, Any]]:
             _load_pins_authorized,
             load_catalog,
             receiver_pin_gaps,
+            revoking_receivers,
         )
     except ImportError:  # pragma: no cover - packaging guard
         return None
@@ -1348,6 +1179,7 @@ def _trust_completeness(project_dir: Path) -> Optional[Dict[str, Any]]:
     catalog_to_pin = 0
     pin_to_catalog = 0
     receiver_gaps: Dict[str, Dict[str, int]] = {}
+    loaded_pins: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for agent_dir in sorted(agents_dir.iterdir()):
         if not is_agent_dir(agent_dir):
             continue
@@ -1367,17 +1199,22 @@ def _trust_completeness(project_dir: Path) -> Optional[Dict[str, Any]]:
         except TrustRootError:
             continue  # The canonical drift report emits the blocking detail.
 
+        loaded_pins[agent_dir.name] = pins
+
+    for receiver, pins in loaded_pins.items():
         receiver_count += 1
         catalog_gap_kids, pin_gap_kids = receiver_pin_gaps(
             catalog,
             pins,
-            agent_dir.name,
+            receiver,
         )
-        receiver_catalog_to_pin = len(catalog_gap_kids)
+        # `oacp trust bootstrap` leaves out what another receiver revoked.
+        receiver_catalog_to_pin = sum(
+            not revoking_receivers(loaded_pins, kid) for kid in catalog_gap_kids)
         receiver_pin_to_catalog = len(pin_gap_kids)
         catalog_to_pin += receiver_catalog_to_pin
         pin_to_catalog += receiver_pin_to_catalog
-        receiver_gaps[agent_dir.name] = {
+        receiver_gaps[receiver] = {
             "catalog_to_pin": receiver_catalog_to_pin,
             "pin_to_catalog": receiver_pin_to_catalog,
         }
@@ -1417,7 +1254,7 @@ def check_trust(
             name="trust-root",
             severity=Severity.skip,
             message="no trust files — message signing not in use for this project",
-            fix_hint="Opt in with `oacp trust keygen` + `oacp trust import`",
+            fix_hint=f"Opt in with `oacp trust bootstrap {project_dir.name}`",
         ))
         return cat
 
@@ -1445,15 +1282,38 @@ def check_trust(
             fix_hint=fix_hint,
         ))
 
+    enforce_receivers = _configured_enforce_receivers(
+        project_dir,
+        yaml_loader=yaml_loader,
+    )
+    unsigned = _unsigned_senders(project_dir) if enforce_receivers else {}
+    for sender, own_block in unsigned.items():
+        holders = [receiver for receiver in enforce_receivers if receiver != sender]
+        if holders:
+            # `oacp agent add` after a bootstrap lands here: the new agent's
+            # sends succeed and every enforcing receiver holds them.
+            cat.results.append(DoctorResult(
+                name="trust-unsigned-sender",
+                severity=Severity.warn,
+                message=(
+                    f"{sender}: does not sign what it sends; held by "
+                    f"{', '.join(holders)} (verify_mode: enforce)"
+                ),
+                fix_hint=(
+                    "Its own signing block says so, and bootstrap keeps that. If it should "
+                    f"sign, set sign_messages: true in "
+                    f"{project_dir / 'agents' / sender / 'config.yaml'}, then check the pins: "
+                    f"oacp trust bootstrap {project_dir.name}"
+                    if own_block
+                    else f"Run: oacp trust bootstrap {project_dir.name}"
+                ),
+            ))
+
     completeness = _trust_completeness(project_dir)
     if completeness is not None:
         catalog_to_pin = completeness["catalog_to_pin"]
         pin_to_catalog = completeness["pin_to_catalog"]
         gap_count = catalog_to_pin + pin_to_catalog
-        enforce_receivers = _configured_enforce_receivers(
-            project_dir,
-            yaml_loader=yaml_loader,
-        )
         severity = Severity.ok
         if gap_count:
             severity = Severity.error if enforce_receivers else Severity.warn
@@ -1483,8 +1343,9 @@ def check_trust(
                 f"{receiver_note}"
             ),
             fix_hint=(
-                "Run the pre-enforce re-pin sweep for peer catalog identities; "
-                "re-import or revoke active pins absent from the catalog"
+                f"Agents on this machine: oacp trust bootstrap {project_dir.name}. "
+                "Others: import each missing peer key; re-import or revoke active "
+                "pins absent from the catalog"
                 if gap_count
                 else ""
             ),

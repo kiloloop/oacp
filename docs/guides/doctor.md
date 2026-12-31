@@ -64,6 +64,8 @@ Validates each agent's receiver-autonomy setup (see `docs/protocol/autonomy.md`)
   allow_pr_artifacts | allow`), `allow_without_task_profile` entries, and
   receiver-controlled `private_repo_allowlist` entries, and
   `continuation_grants`; an absent config is fine (defaults to `always_pause`)
+  unless it was signed: then it is an error, and the agent's inbox holds every
+  message until the file is back
 - **audit directory** — warns if `agents/<agent>/audit/autonomy_decisions/` is missing
 - **orphaned policy refs** — warns when an audit event's `policy_path` points at a config file that no longer exists. After the OACP home has moved, the same file in the project counts
 - **old audit records** — counts records that only lack what older versions did not write, one line per kind and without a warning. A record whose human decision was overwritten still warns
@@ -77,9 +79,14 @@ when the project has any trust files; skips otherwise.
   catalog never recorded
 - **catalog-not-pinned** (advisory) — a cataloged identity a receiver does
   not pin; escalates to warn when the identity is live (another receiver
-  pins it, or the receiver's inbox holds traffic from that agent). The
-  field signature of this gap: live messages annotating
-  `signed-unknown-kid` while the trust root otherwise reports clean.
+  pins it, or the receiver's inbox holds traffic from that agent), unless
+  some receiver revoked it. The field signature of this gap: live messages
+  annotating `signed-unknown-kid` while the trust root otherwise reports clean.
+- **unsigned-sender** (warn) — an agent whose config does not sign, while
+  another agent enforces: its sends succeed and are then held. This is what a
+  project shows after `oacp agent add`; `oacp trust bootstrap <project>` fixes
+  it for agents on this machine, except where the agent's own `signing` block
+  says not to sign
 - **unreadable files** (error) — a pins file or catalog that fails its own
   reader's integrity checks (wrong thumbprint, non-canonical encodings,
   private key material) is reported whole-file, not per-entry
@@ -212,6 +219,14 @@ The exit code reflects the overall result:
 | `packets/ — N invalid YAML file(s)` | Check YAML syntax in the reported files |
 | `<agent>/status.yaml — missing required field` | Add the missing field; see `templates/agent_status.template.yaml` |
 | `<agent>/status.yaml — unknown capabilities` | Use capabilities from the canonical set (see protocol spec) |
+
+### Trust Root
+
+| Issue | Fix |
+|-------|-----|
+| `no trust files — message signing not in use` | `oacp trust bootstrap <project>` to sign and verify between this machine's agents |
+| `<agent>: does not sign what it sends; held by ...` | `oacp trust bootstrap <project>`, or enable signing where that agent runs. If its `config.yaml` has a `signing` block, set `sign_messages: true` there first |
+| `pin completeness — N gap(s)` | `oacp trust bootstrap <project>` for agents on this machine; `oacp trust import` for keys from another one |
 
 ### Agent Status
 

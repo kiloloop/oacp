@@ -8,6 +8,8 @@ import json
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import autonomy_gate  # noqa: E402
+import record_autonomy_outcome  # noqa: E402
 import trust_cli  # noqa: E402
 from finalize_autonomy_record import validate_audit_record  # noqa: E402
 from message_signing import (  # noqa: E402
@@ -37,6 +40,7 @@ pytestmark = pytest.mark.skipif(
 class Receiver:
     def __init__(self, home):
         self.home = home
+        self.sequence = 0
         project = home / "projects" / "sample"
         self.root = project / "agents" / "reviewer"
         self.audit = self.root / "audit" / "autonomy_decisions"
@@ -103,32 +107,47 @@ class Receiver:
             related_pr=related,
             conversation_id=f"conv-20260101-author-{number}",
         )
+        # Several requests in the same thread can arrive in the same second.
+        self.sequence += 1
+        message["id"] = f"msg-20260101000000-author-{self.sequence:04x}"
         raw = render_yaml(message).encode()
         path = self.root / "inbox" / f"review-{number}.yaml"
         path.write_bytes(sign_and_append(raw, self.signers) if signed else raw)
         return path
 
-    def gate(self, path, *, code=0, audit=None):
+    def _gate_args(self, path, audit=None):
+        return [
+            "--oacp-dir", str(self.home),
+            "--config", str(self.config),
+            "--receiver", "reviewer",
+            "--message", str(path),
+            "--audit-dir", str(audit or self.audit),
+        ]
+
+    def gate(self, path, *, audit=None):
+        # Exercise the full CLI on disk without starting an interpreter per case.
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            result = autonomy_gate.main(self._gate_args(path, audit))
+        assert result == 0, err.getvalue()
+        return json.loads(out.getvalue())
+
+    def gate_subprocess(self, path, *, code=0):
+        # Exit status, replay and concurrent writers need real processes.
         run = subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPTS / "autonomy_gate.py"),
-                "--oacp-dir",
-                str(self.home),
-                "--config",
-                str(self.config),
-                "--receiver",
-                "reviewer",
-                "--message",
-                str(path),
-                "--audit-dir",
-                str(audit or self.audit),
-            ],
-            text=True,
-            capture_output=True,
+            [sys.executable, str(SCRIPTS / "autonomy_gate.py"), *self._gate_args(path)],
+            text=True, capture_output=True,
         )
         assert run.returncode == code, run.stderr
-        return json.loads(run.stdout) if code != 2 else run.stderr
+        return run.stderr if code == 2 else json.loads(run.stdout)
+
+    def record_outcome(self, first, decision, *, scope=None):
+        args = [
+            str(self.record(first)), "--decision", decision, "--actor", "operator",
+            "--grant-decision", "approved" if scope is not None else "not_requested",
+        ]
+        if scope is not None:
+            args.extend(["--grant-scope-file", str(scope)])
+        assert record_autonomy_outcome.main(args) == 0
 
     def record(self, decision):
         return next(self.audit.glob(f"*_{decision['message_id']}.yaml"))
@@ -168,7 +187,7 @@ def test_private_review_signed_receipt(receiver, grants):
     scope = record["scope_envelope"]
     assert scope["comments_on_github"] and scope["submits_github_review"]
     assert not scope["merges_pr"] and not scope["commits_changes"]
-    assert receiver.gate(message)["reason_codes"] == ["message_replayed"]
+    assert receiver.gate_subprocess(message)["reason_codes"] == ["message_replayed"]
     scope["merges_pr"] = True
     assert validate_audit_record(record)
 
@@ -196,7 +215,7 @@ def test_receiver_controls_opt_in(receiver, settings, reason):
 def test_verified_intake_and_canonical_history_required(receiver, tmp_path):
     receiver.configure()
     unsigned = receiver.request(signed=False)
-    assert receiver.gate(unsigned, code=3)["decision"] == "intake_rejected"
+    assert receiver.gate_subprocess(unsigned, code=3)["decision"] == "intake_rejected"
     assert not list(receiver.audit.glob("*.yaml"))
     signed = receiver.request(2)
     other = receiver.gate(signed, audit=tmp_path / "other")
@@ -249,17 +268,21 @@ def test_no_new_authority_for_other_messages(receiver, kind):
 def test_count_by_pr_across_threads_and_concurrent_reservations(receiver):
     receiver.configure()
     for number in (1, 2):
-        decision = receiver.gate(receiver.request(number, repo="SAMPLE/Widget"))
+        decision = receiver.gate_subprocess(
+            receiver.request(number, repo="SAMPLE/Widget")
+        )
         assert decision["review"]["effective_round"] == number
         assert decision["decision"] == "auto_accepted"
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(
-            pool.map(receiver.gate, [receiver.request(3), receiver.request(4)])
+            pool.map(
+                receiver.gate_subprocess, [receiver.request(3), receiver.request(4)]
+            )
         )
     assert sorted(d["decision"] for d in results) == ["auto_accepted", "paused"]
     assert sorted(d["review"]["effective_round"] for d in results) == [3, 4]
     assert any(d["reason_codes"] == ["private_review_round_exceeded"] for d in results)
-    other = receiver.gate(receiver.request(5, pr=8, related="8"))
+    other = receiver.gate_subprocess(receiver.request(5, pr=8, related="8"))
     assert other["decision"] == "auto_accepted"
     assert other["review"]["effective_round"] == 1
 
@@ -276,20 +299,7 @@ def test_no_or_hold_survives_opt_in_and_thread_change(receiver, declined):
     receiver.configure(enabled=False)
     first = receiver.gate(receiver.request())
     if declined:
-        subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPTS / "record_autonomy_outcome.py"),
-                str(receiver.record(first)),
-                "--decision",
-                "declined",
-                "--actor",
-                "operator",
-                "--grant-decision",
-                "not_requested",
-            ],
-            check=True,
-        )
+        receiver.record_outcome(first, "declined")
     receiver.configure()
     assert receiver.gate(receiver.request(2))["reason_codes"] == ["private_review_held"]
 
@@ -395,22 +405,7 @@ def manual_grant(receiver, **limits):
             }
         )
     )
-    subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPTS / "record_autonomy_outcome.py"),
-            str(receiver.record(first)),
-            "--decision",
-            "approved",
-            "--actor",
-            "operator",
-            "--grant-decision",
-            "approved",
-            "--grant-scope-file",
-            str(scope),
-        ],
-        check=True,
-    )
+    receiver.record_outcome(first, "approved", scope=scope)
     return original
 
 
@@ -436,11 +431,11 @@ def test_unreadable_or_incomplete_history_stops_admission(receiver):
     record = yaml.safe_load(path.read_text())
     del record["review"]
     path.write_text(yaml.safe_dump(record))
-    assert "incomplete private review history" in receiver.gate(
+    assert "incomplete private review history" in receiver.gate_subprocess(
         receiver.request(2), code=2
     )
     path.write_text("bad: [")
-    assert "ERROR:" in receiver.gate(receiver.request(3), code=2)
+    assert "ERROR:" in receiver.gate_subprocess(receiver.request(3), code=2)
     assert len(list(receiver.audit.glob("*.yaml"))) == 1
 
 
@@ -458,20 +453,7 @@ def test_corrected_request_cannot_lose_a_decline(receiver, text):
     receiver.configure()
     first = receiver.gate(receiver.request(text=text))
     assert first["reason_codes"] == ["private_review_ineligible"]
-    subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPTS / "record_autonomy_outcome.py"),
-            str(receiver.record(first)),
-            "--decision",
-            "declined",
-            "--actor",
-            "operator",
-            "--grant-decision",
-            "not_requested",
-        ],
-        check=True,
-    )
+    receiver.record_outcome(first, "declined")
     assert receiver.gate(receiver.request(2))["reason_codes"] == ["private_review_held"]
     record = yaml.safe_load(receiver.record(first).read_text())
     assert record["review"]["pr"] == 7 and "repo" not in record["review"]
@@ -548,20 +530,7 @@ def test_conflicting_numbers_hold_both_until_resolved(receiver):
 def test_manual_unbound_approval_confers_no_extra_authority_or_start(receiver):
     receiver.configure()
     first = receiver.gate(receiver.request(text="pr: 7"))
-    subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPTS / "record_autonomy_outcome.py"),
-            str(receiver.record(first)),
-            "--decision",
-            "approved",
-            "--actor",
-            "operator",
-            "--grant-decision",
-            "not_requested",
-        ],
-        check=True,
-    )
+    receiver.record_outcome(first, "approved")
     result = receiver.gate(receiver.request(2))
     assert result["review"]["effective_round"] == 1
     assert not result["scope_envelope"]["submits_github_review"]

@@ -133,7 +133,7 @@ Put runtime-specific execution details in `## Runtime Adapters`:
 
 | Concern | Claude Code | Codex |
 |---------|-------------|-------|
-| Background tasks | Monitor tool running `oacp watch` for recurring events; `run_in_background: true` on Bash tool for one-shot waits | Foreground loop in session |
+| Background tasks | Monitor tool running `oacp watch --follow` for recurring events; `run_in_background: true` on Bash tool for one-shot waits | Foreground loop in session |
 | File reading | Read tool | `cat` or inline python |
 | YAML parsing | Read tool (raw text, LLM parses) | `python3 yaml.safe_load` |
 | Sandbox | Sandboxed by default; retry with `dangerouslyDisableSandbox: true` only after a command fails on a sandbox restriction | Use default permissions; request escalation only when required by environment policy |
@@ -192,7 +192,7 @@ See the current Claude and Codex implementations in the [oacp-skills](https://gi
 - `codex/skills/check-inbox/SKILL.md`
 
 Key differences that would live in `## Runtime Adapters`:
-- Claude: Monitor tool running `oacp watch`
+- Claude: Monitor tool running `oacp watch --follow`
 - Codex: foreground loop in session
 - Claude: Read tool for YAML parsing
 - Codex: `python3 yaml.safe_load` for structured parsing

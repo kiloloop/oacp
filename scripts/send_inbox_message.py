@@ -117,11 +117,12 @@ def unused_message_id(project_dir: Path, sender: str) -> str:
     ]
     while True:
         message_id = generate_message_id(sender)
-        since, recent = message_id.split("-")[1], b""
+        since = message_id.split("-")[1]
+        recent = bytearray()
         for path in (path for folder in folders for path in folder.glob("*.yaml")):
             if path.name[:len(since)] >= since:
                 with contextlib.suppress(OSError):
-                    recent += read_message_bounded(path)
+                    recent.extend(read_message_bounded(path))
         if message_id.encode() not in recent:
             return message_id
 
@@ -428,36 +429,24 @@ def _fits_block(value: str) -> bool:
     """True when a `|` block reads back as *value* (but for final newlines)."""
     if _UNPRINTABLE_RE.search(value):
         return False
-    # The first line with text sets the indentation of the whole block.
-    first = next((line for line in value.split("\n") if line.strip(" ")), "")
-    return bool(first) and not first.startswith((" ", "\t")) and not any(
-        line and not line.strip(" ") for line in value.split(first, 1)[0].split("\n")
-    )
+    # Empty lines may precede the text. Any leading indentation changes
+    # how a YAML reader determines the block's indentation.
+    start = value.lstrip("\n")
+    return bool(start) and not start.startswith((" ", "\t"))
 
 
 def _yaml_escape_scalar(value: str, *, free: bool = False) -> str:
     """Quote a scalar value if it contains YAML-special characters."""
-    if not value:
-        return '""'
-    if "\t" in value or (free and not _PLAIN_TEXT_RE.fullmatch(value)):
+    if (
+        not value
+        or (free and not _PLAIN_TEXT_RE.fullmatch(value))
+        or _UNPRINTABLE_RE.search(value)
+        or value.startswith(("!", "=", "~", "-", "..."))
+        or value != value.strip()
+        or value in _YAML_RESERVED_WORDS
+        or any(char in value for char in "\t\n:#{}[],&*?|>'\"%@`")
+    ):
         return _yaml_quoted(value)
-    if _UNPRINTABLE_RE.search(value) or value[0] in "!=~\t" or value.startswith("..."):
-        return _yaml_quoted(value)
-    # Newlines in scalar fields must be escaped
-    if "\n" in value:
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-        return f'"{escaped}"'
-    # YAML reserved bare words need quoting
-    if value in _YAML_RESERVED_WORDS:
-        return f'"{value}"'
-    # Quote if contains characters that need escaping
-    needs_quoting = any(
-        c in value for c in (":", "#", "{", "}", "[", "]", ",", "&", "*", "?", "|", ">", "'", '"', "%", "@", "`")
-    )
-    if needs_quoting or value.startswith(("-", " ")) or value != value.strip():
-        # Use double quotes with minimal escaping
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
     return value
 
 
@@ -755,9 +744,12 @@ def _load_signing_config(project_dir: Path, sender: str) -> Dict[str, Any]:
             f"cannot read sender config {config_path}: {exc} — refusing to "
             "guess signing intent"
         ) from exc
-    if not loaded:
-        return {}
-    signing = loaded.get("signing")
+    return signing_settings(loaded, config_path)
+
+
+def signing_settings(config: Dict[str, Any], config_path: Path) -> Dict[str, Any]:
+    """The checked `signing:` block of an already-read config; {} when absent."""
+    signing = config.get("signing")
     if signing is None:
         return {}
     if not isinstance(signing, dict):
@@ -946,7 +938,7 @@ def send_message(
     report: Dict[str, Any] = {
         "message_id": msg["id"],
         "from": sender,
-        "to": recipients_list if is_broadcast else recipients_list[0],
+        "to": to_value,
         "type": msg_type,
         "priority": priority,
         "subject": subject,

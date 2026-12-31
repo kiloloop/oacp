@@ -35,17 +35,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 from _oacp_constants import is_agent_dir
+from _oacp_env import resolve_oacp_home
 from _oacp_yaml import YAMLMappingError, load_yaml_mapping
-
-
-def _resolve_oacp_home(explicit: Optional[str] = None) -> Path:
-    from _oacp_env import resolve_oacp_home
-
-    return resolve_oacp_home(explicit)
-
-
-def _coerce_oacp_home(explicit: Optional[Union[str, Path]]) -> Path:
-    return _resolve_oacp_home(str(explicit)) if explicit is not None else _resolve_oacp_home()
 
 
 def _parse_yaml_mapping_bytes(raw: bytes, path: Path) -> Dict[str, Any]:
@@ -110,6 +101,16 @@ def _mtime_stub(
     return stub
 
 
+def _preview_fields(data: Dict[str, Any]) -> Dict[str, str]:
+    """Display fields shared by inbox rows and watch events after intake."""
+    return {
+        "from": str(data.get("from", "")).strip() or "?",
+        "type": str(data.get("type", "")).strip() or "?",
+        "priority": str(data.get("priority", "")).strip() or "?",
+        "subject": str(data.get("subject", "")).strip() or "(no subject)",
+    }
+
+
 def _message_preview(
     path: Path,
     now: Optional[dt.datetime] = None,
@@ -158,10 +159,7 @@ def _message_preview(
         created_at_raw = created_at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     preview = {
-        "from": str(data.get("from", "")).strip() or "?",
-        "type": str(data.get("type", "")).strip() or "?",
-        "priority": str(data.get("priority", "")).strip() or "?",
-        "subject": str(data.get("subject", "")).strip() or "(no subject)",
+        **_preview_fields(data),
         "created_at_utc": created_at_raw,
         "age": _format_age(created_at, now=now),
         "path": str(path),
@@ -227,7 +225,7 @@ def list_inbox(
     if agent is None and not list_all:
         raise ValueError("either --agent or --all is required")
 
-    oacp_root = _coerce_oacp_home(oacp_dir)
+    oacp_root = resolve_oacp_home(str(oacp_dir) if oacp_dir is not None else None)
     project_dir = oacp_root / "projects" / project
     if not project_dir.is_dir():
         raise ValueError(f"project '{project}' not found under {oacp_root / 'projects'}")
@@ -241,8 +239,6 @@ def list_inbox(
             path.name for path in agents_dir.iterdir() if is_agent_dir(path)
         )
     else:
-        if agent is None:
-            raise ValueError("agent name is required when --all is not set")
         if not (agents_dir / agent).is_dir():
             raise ValueError(f"agent '{agent}' not found in project '{project}'")
         agent_names = [agent]

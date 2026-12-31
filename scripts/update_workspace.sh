@@ -165,45 +165,18 @@ for dir in "${EXPECTED_DIRS[@]}"; do
   fi
 done
 
-# ── Phase 2: Ensure .gitkeep files ──────────────────────────────────────
-# .gitkeep goes in dirs that are typically empty placeholders.
-# NOT in memory/, state/, logs/ — those get real content.
-
-for dir in "${GITKEEP_DIRS[@]}"; do
-  target="$PROJECT_ROOT/$dir/.gitkeep"
-  if [[ -f "$target" ]]; then
-    log_action "~" "file $dir/.gitkeep"
-    ((UNCHANGED+=1))
-  else
-    if [[ "$DRY_RUN" == true ]]; then
-      log_action "+" "file $dir/.gitkeep (dry-run)"
-    else
+write_initial_file() {
+  local target="$PROJECT_ROOT/$1"
+  case "$1" in
+    */.gitkeep)
       touch "$target"
-      log_action "+" "file $dir/.gitkeep"
-    fi
-    ((CREATED+=1))
-  fi
-done
-
-# ── Phase 3: Ensure receiver autonomy config templates ──────────────────
-RECEIVER_CONFIG_TEMPLATE="$SCRIPT_DIR/../templates/receiver_config.template.yaml"
-
-if [[ ${#AGENT_NAMES[@]} -gt 0 ]]; then
-  for agent_name in "${AGENT_NAMES[@]}"; do
-    agent_dir="$PROJECT_ROOT/agents/$agent_name"
-    config_file="$agent_dir/config.yaml"
-
-    if [[ -f "$config_file" ]]; then
-      log_action "~" "file agents/$agent_name/config.yaml"
-      ((UNCHANGED+=1))
-    else
-      if [[ "$DRY_RUN" == true ]]; then
-        log_action "+" "file agents/$agent_name/config.yaml (dry-run)"
+      ;;
+    agents/*/config.yaml)
+      local template="$SCRIPT_DIR/../templates/receiver_config.template.yaml"
+      if [[ -f "$template" ]]; then
+        cp "$template" "$target"
       else
-        if [[ -f "$RECEIVER_CONFIG_TEMPLATE" ]]; then
-          cp "$RECEIVER_CONFIG_TEMPLATE" "$config_file"
-        else
-          cat > "$config_file" <<'EOM'
+        cat > "$target" <<'EOM'
 autonomy:
   default_mode: always_pause
   auto_review_thresholds:
@@ -219,78 +192,37 @@ autonomy:
     - brainstorm_request
   private_repo_allowlist: []
 EOM
-        fi
-        log_action "+" "file agents/$agent_name/config.yaml"
       fi
-      ((CREATED+=1))
-    fi
-  done
-fi
-
-# ── Phase 4: Ensure memory files ────────────────────────────────────────
-EXAMPLES_DIR="$SCRIPT_DIR/../examples"
-
-if [[ ! -f "$PROJECT_ROOT/memory/project_facts.md" ]]; then
-  if [[ "$DRY_RUN" == true ]]; then
-    log_action "+" "file memory/project_facts.md (dry-run)"
-  else
-    if [[ -f "$EXAMPLES_DIR/project_facts.example.md" ]]; then
-      cp "$EXAMPLES_DIR/project_facts.example.md" "$PROJECT_ROOT/memory/project_facts.md"
-    else
-      cat > "$PROJECT_ROOT/memory/project_facts.md" <<'EOM'
+      ;;
+    memory/project_facts.md)
+      local example="$SCRIPT_DIR/../examples/project_facts.example.md"
+      if [[ -f "$example" ]]; then
+        cp "$example" "$target"
+      else
+        cat > "$target" <<'EOM'
 # Project Facts
 
 - Project workspace created.
 EOM
-    fi
-    log_action "+" "file memory/project_facts.md"
-  fi
-  ((CREATED+=1))
-else
-  log_action "~" "file memory/project_facts.md"
-  ((UNCHANGED+=1))
-fi
-
-if [[ ! -f "$PROJECT_ROOT/memory/decision_log.md" ]]; then
-  if [[ "$DRY_RUN" == true ]]; then
-    log_action "+" "file memory/decision_log.md (dry-run)"
-  else
-    cat > "$PROJECT_ROOT/memory/decision_log.md" <<EOM
+      fi
+      ;;
+    memory/decision_log.md)
+      cat > "$target" <<EOM
 # Decision Log
 
 ## $(date +%F)
 - Project workspace initialized.
 EOM
-    log_action "+" "file memory/decision_log.md"
-  fi
-  ((CREATED+=1))
-else
-  log_action "~" "file memory/decision_log.md"
-  ((UNCHANGED+=1))
-fi
-
-if [[ ! -f "$PROJECT_ROOT/memory/open_threads.md" ]]; then
-  if [[ "$DRY_RUN" == true ]]; then
-    log_action "+" "file memory/open_threads.md (dry-run)"
-  else
-    cat > "$PROJECT_ROOT/memory/open_threads.md" <<'EOM'
+      ;;
+    memory/open_threads.md)
+      cat > "$target" <<'EOM'
 # Open Threads
 
 - None yet.
 EOM
-    log_action "+" "file memory/open_threads.md"
-  fi
-  ((CREATED+=1))
-else
-  log_action "~" "file memory/open_threads.md"
-  ((UNCHANGED+=1))
-fi
-
-if [[ ! -f "$PROJECT_ROOT/memory/known_debt.md" ]]; then
-  if [[ "$DRY_RUN" == true ]]; then
-    log_action "+" "file memory/known_debt.md (dry-run)"
-  else
-    cat > "$PROJECT_ROOT/memory/known_debt.md" <<'EOM'
+      ;;
+    memory/known_debt.md)
+      cat > "$target" <<'EOM'
 # Known Debt
 
 Use this file to track verified, unresolved project debt that future sessions
@@ -300,47 +232,80 @@ should not rediscover from scratch.
 | --- | --- | --- | --- | --- |
 | _None yet._ |  |  |  |  |
 EOM
-    log_action "+" "file memory/known_debt.md"
+      ;;
+  esac
+}
+
+ensure_file() {
+  local relative="$1" target="$PROJECT_ROOT/$1"
+  if [[ -f "$target" ]]; then
+    log_action "~" "file $relative"
+    ((UNCHANGED+=1))
+    return
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    log_action "+" "file $relative (dry-run)"
+  else
+    write_initial_file "$relative"
+    log_action "+" "file $relative"
   fi
   ((CREATED+=1))
-else
-  log_action "~" "file memory/known_debt.md"
-  ((UNCHANGED+=1))
+}
+
+# ── Phase 2: Ensure .gitkeep files ──────────────────────────────────────
+for dir in "${GITKEEP_DIRS[@]}"; do
+  ensure_file "$dir/.gitkeep"
+done
+
+# ── Phase 3: Ensure receiver autonomy config templates ──────────────────
+if [[ ${#AGENT_NAMES[@]} -gt 0 ]]; then
+  for agent_name in "${AGENT_NAMES[@]}"; do
+    ensure_file "agents/$agent_name/config.yaml"
+  done
 fi
+
+# ── Phase 4: Ensure memory files ────────────────────────────────────────
+for name in project_facts.md decision_log.md open_threads.md known_debt.md; do
+  ensure_file "memory/$name"
+done
 
 # ── Phase 5: workspace.json ──────────────────────────────────────────────
 # spec_version names the protocol contract the workspace was written
 # against (single source: _oacp_constants.SPEC_VERSION). The retired
 # standards_version field (an old VERSION-file stamp) is no longer written;
 # an existing value is left untouched for readers that have not migrated.
-SPEC_VERSION="$(python3 -c "
-import sys
-sys.path.insert(0, sys.argv[1])
-from _oacp_constants import SPEC_VERSION
-print(SPEC_VERSION)
-" "$SCRIPT_DIR")"
-
 WORKSPACE_JSON="$PROJECT_ROOT/workspace.json"
+write_workspace_json() {
+  python3 -c '
+import sys
+sys.path = [sys.argv[1]] + [p for p in sys.path if p]  # not the current folder
+import datetime, json
+from _oacp_constants import SPEC_VERSION, atomic_write_text
+
+path, project, action = sys.argv[2:]
+if action == "update":
+    with open(path) as f:
+        data = json.load(f)
+else:
+    data = {
+        "project_name": project,
+        "repo_path": None,
+        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+data["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+data["spec_version"] = SPEC_VERSION
+try:
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n")
+except OSError as exc:
+    sys.exit(f"Error: cannot write {path}: {exc}")
+' "$SCRIPT_DIR" "$WORKSPACE_JSON" "$PROJECT_NAME" "$1"
+}
+
 if [[ -f "$WORKSPACE_JSON" ]]; then
   if [[ "$DRY_RUN" == true ]]; then
     log_action "~" "file workspace.json (dry-run, would update timestamps)"
   else
-    python3 -c "
-import sys
-sys.path = [sys.argv[3]] + [p for p in sys.path if p]  # not the current folder
-import json, datetime
-from _oacp_constants import atomic_write_text
-path = sys.argv[1]
-version = sys.argv[2]
-with open(path) as f:
-    data = json.load(f)
-data['updated_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-data['spec_version'] = version
-try:
-    atomic_write_text(path, json.dumps(data, indent=2) + '\n')
-except OSError as exc:
-    sys.exit(f'Error: cannot write {path}: {exc}')
-" "$WORKSPACE_JSON" "$SPEC_VERSION" "$SCRIPT_DIR"
+    write_workspace_json update
     log_action "~" "file workspace.json (updated timestamps)"
   fi
   ((UNCHANGED+=1))
@@ -348,23 +313,7 @@ else
   if [[ "$DRY_RUN" == true ]]; then
     log_action "+" "file workspace.json (dry-run)"
   else
-    python3 -c "
-import sys
-sys.path = [sys.argv[4]] + [p for p in sys.path if p]  # not the current folder
-import json, datetime
-from _oacp_constants import atomic_write_text
-data = {
-    'project_name': sys.argv[1],
-    'repo_path': None,
-    'created_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    'updated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    'spec_version': sys.argv[2]
-}
-try:
-    atomic_write_text(sys.argv[3], json.dumps(data, indent=2) + '\n')
-except OSError as exc:
-    sys.exit(f'Error: cannot write {sys.argv[3]}: {exc}')
-" "$PROJECT_NAME" "$SPEC_VERSION" "$WORKSPACE_JSON" "$SCRIPT_DIR"
+    write_workspace_json create
     log_action "+" "file workspace.json"
   fi
   ((CREATED+=1))

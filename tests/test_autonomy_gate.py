@@ -60,6 +60,17 @@ def _load_yaml(path: Path) -> Dict[str, Any]:
     return data
 
 
+def _run_gate_cli(
+    config_path: Path, message_path: Path, audit_dir: Path, *, receiver: str = "codex"
+) -> int:
+    return autonomy_main([
+        "--config", str(config_path),
+        "--message", str(message_path),
+        "--audit-dir", str(audit_dir),
+        "--receiver", receiver,
+    ])
+
+
 def _assert_subset(expected: Any, actual: Any) -> None:
     if isinstance(expected, dict):
         assert isinstance(actual, dict)
@@ -257,16 +268,7 @@ def test_autonomy_gate_cli_writes_audit_and_preserves_stdout(
     message_path = FIXTURE_ROOT / "messages" / "clean_task.yaml"
     audit_dir = tmp_path / "audit" / "autonomy_decisions"
 
-    assert autonomy_main([
-        "--config",
-        str(config_path),
-        "--message",
-        str(message_path),
-        "--audit-dir",
-        str(audit_dir),
-        "--receiver",
-        "codex",
-    ]) == 0
+    assert _run_gate_cli(config_path, message_path, audit_dir) == 0
 
     first_output = capsys.readouterr()
     stdout_decision = json.loads(first_output.out)
@@ -298,16 +300,7 @@ def test_autonomy_gate_cli_writes_audit_and_preserves_stdout(
     assert runtime["model_unknown_reason"]
     assert audit_files[0].with_name(audit_files[0].name + ".lock").is_file()
 
-    assert autonomy_main([
-        "--config",
-        str(config_path),
-        "--message",
-        str(message_path),
-        "--audit-dir",
-        str(audit_dir),
-        "--receiver",
-        "codex",
-    ]) == 0
+    assert _run_gate_cli(config_path, message_path, audit_dir) == 0
 
     replay_output = capsys.readouterr()
     replay_decision = json.loads(replay_output.out)
@@ -318,8 +311,6 @@ def test_autonomy_gate_cli_writes_audit_and_preserves_stdout(
 
 
 def test_autonomy_gate_self_stamps_evaluator_provenance() -> None:
-    import autonomy_gate
-
     config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml")
     message = _load_yaml(FIXTURE_ROOT / "messages" / "clean_task.yaml")
 
@@ -328,7 +319,7 @@ def test_autonomy_gate_self_stamps_evaluator_provenance() -> None:
     prov = decision["evaluator"]
     assert prov["source"] == "scripts/autonomy_gate.py"
     expected = hashlib.sha256(
-        Path(autonomy_gate.__file__).read_bytes()
+        Path(gate.__file__).read_bytes()
     ).hexdigest()
     assert prov["content_sha256"] == expected
     assert prov["executed"] is True
@@ -1059,6 +1050,17 @@ def test_stacked_negation_cannot_demote_first_hard_stop_occurrence(
     _assert_lexical_hit(decision, body, pattern, "non_demotable")
 
 
+def _private_pr_decision(task_text: str) -> Dict[str, Any]:
+    config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml")
+    message = _load_yaml(FIXTURE_ROOT / "messages" / "private_pr_artifacts.yaml")
+    original = (
+        "Update the existing branch, open a pull request, and post the review comment."
+    )
+    assert original in message["body"]
+    message["body"] = message["body"].replace(original, task_text)
+    return evaluate_autonomy(message, config)
+
+
 @pytest.mark.parametrize(
     "task_text",
     [
@@ -1075,14 +1077,7 @@ def test_stacked_negation_cannot_demote_first_hard_stop_occurrence(
     ],
 )
 def test_negation_vocabulary_demotes_same_clause_side_effect(task_text: str) -> None:
-    config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml")
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "private_pr_artifacts.yaml")
-    message["body"] = message["body"].replace(
-        "Update the existing branch, open a pull request, and post the review comment.",
-        task_text,
-    )
-
-    decision = evaluate_autonomy(message, config)
+    decision = _private_pr_decision(task_text)
 
     assert decision["decision"] == "auto_accepted"
     assert {
@@ -1101,14 +1096,7 @@ def test_negation_vocabulary_demotes_same_clause_side_effect(task_text: str) -> 
 def test_negation_heading_demotes_side_effect_inside_bounded_block(
     task_text: str,
 ) -> None:
-    config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml")
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "private_pr_artifacts.yaml")
-    message["body"] = message["body"].replace(
-        "Update the existing branch, open a pull request, and post the review comment.",
-        task_text,
-    )
-
-    decision = evaluate_autonomy(message, config)
+    decision = _private_pr_decision(task_text)
 
     assert decision["decision"] == "auto_accepted"
     assert {
@@ -1125,14 +1113,7 @@ def test_negation_heading_demotes_side_effect_inside_bounded_block(
     ],
 )
 def test_negation_heading_does_not_escape_its_block(task_text: str) -> None:
-    config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml")
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "private_pr_artifacts.yaml")
-    message["body"] = message["body"].replace(
-        "Update the existing branch, open a pull request, and post the review comment.",
-        task_text,
-    )
-
-    decision = evaluate_autonomy(message, config)
+    decision = _private_pr_decision(task_text)
 
     assert decision["decision"] == "paused"
     assert decision["reason_codes"] == ["hard_stop_external_side_effect"]
@@ -1149,14 +1130,7 @@ def test_negation_heading_does_not_escape_its_block(task_text: str) -> None:
 def test_ambiguous_negation_forms_do_not_scope_over_heading_blocks(
     task_text: str,
 ) -> None:
-    config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml")
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "private_pr_artifacts.yaml")
-    message["body"] = message["body"].replace(
-        "Update the existing branch, open a pull request, and post the review comment.",
-        task_text,
-    )
-
-    decision = evaluate_autonomy(message, config)
+    decision = _private_pr_decision(task_text)
 
     assert decision["decision"] == "paused"
     assert decision["reason_codes"] == ["hard_stop_external_side_effect"]
@@ -1183,14 +1157,7 @@ def test_negation_heading_does_not_demote_non_demotable_patterns(
     reason_code: str,
     matched_pattern: str,
 ) -> None:
-    config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml")
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "private_pr_artifacts.yaml")
-    message["body"] = message["body"].replace(
-        "Update the existing branch, open a pull request, and post the review comment.",
-        task_text,
-    )
-
-    decision = evaluate_autonomy(message, config)
+    decision = _private_pr_decision(task_text)
 
     assert decision["decision"] == "paused"
     assert decision["reason_codes"] == [reason_code]
@@ -1252,13 +1219,36 @@ def test_autonomy_gate_allows_different_receiver_audit(tmp_path: Path) -> None:
     assert decision["decision"] == "auto_accepted"
 
 
-def test_sender_declared_continuation_requires_prior_human_approval() -> None:
-    config = _load_yaml(
+def _thread_config() -> Dict[str, Any]:
+    return _load_yaml(
         FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml"
     )
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
 
-    decision = evaluate_autonomy(message, config)
+
+def _write_thread_audit(tmp_path: Path, audit: Dict[str, Any], name: str) -> None:
+    (tmp_path / name).write_text(
+        yaml.safe_dump(audit, sort_keys=False), encoding="utf-8"
+    )
+
+
+def _continuation_case() -> tuple[Dict[str, Any], Dict[str, Any]]:
+    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
+    prior = _load_yaml(FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml")
+    return message, prior
+
+
+def _evaluate_continuation(
+    tmp_path: Path, message: Dict[str, Any], prior: Dict[str, Any]
+) -> Dict[str, Any]:
+    _write_thread_audit(tmp_path, prior, "prior.yaml")
+    return evaluate_autonomy(
+        message, _thread_config(), audit_dir=tmp_path, receiver="codex"
+    )
+
+
+def test_sender_declared_continuation_requires_prior_human_approval() -> None:
+    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
+    decision = evaluate_autonomy(message, _thread_config())
 
     assert decision["decision"] == "paused"
     assert decision["reason_codes"][0] == "continuation_grant_missing_approval"
@@ -1266,36 +1256,19 @@ def test_sender_declared_continuation_requires_prior_human_approval() -> None:
 
 
 def test_latest_same_thread_grant_denial_repauses(tmp_path: Path) -> None:
-    config = _load_yaml(
-        FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml"
-    )
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
-    message["conversation_id"] = "conv-20260526-iris-001"
-    approved = _load_yaml(
-        FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml"
-    )
-    denied = _load_yaml(
-        FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml"
-    )
+    message, approved = _continuation_case()
+    message["conversation_id"] = approved["conversation_id"]
+    denied = _load_yaml(FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml")
     denied["message_id"] = "msg-20260526042000-iris-denial"
     outcome = denied["result"]["human_outcome"]
     outcome["decided_at_utc"] = "2026-05-26T04:20:00Z"
     outcome["grant"]["decision"] = "denied"
     outcome["grant"]["granted_scope"] = None
-    (tmp_path / "approved.yaml").write_text(
-        yaml.safe_dump(approved, sort_keys=False),
-        encoding="utf-8",
-    )
-    (tmp_path / "denied.yaml").write_text(
-        yaml.safe_dump(denied, sort_keys=False),
-        encoding="utf-8",
-    )
+    _write_thread_audit(tmp_path, approved, "approved.yaml")
+    _write_thread_audit(tmp_path, denied, "denied.yaml")
 
     decision = evaluate_autonomy(
-        message,
-        config,
-        audit_dir=tmp_path,
-        receiver="codex",
+        message, _thread_config(), audit_dir=tmp_path, receiver="codex"
     )
 
     assert decision["decision"] == "paused"
@@ -1306,26 +1279,10 @@ def test_latest_same_thread_grant_denial_repauses(tmp_path: Path) -> None:
 def test_standing_grant_matches_conversation_beyond_immediate_parent(
     tmp_path: Path,
 ) -> None:
-    config = _load_yaml(
-        FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml"
-    )
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
+    message, prior = _continuation_case()
     message["conversation_id"] = "conv-20260526-iris-001"
     message["parent_message_id"] = "msg-20260526042000-iris-intermediate"
-    prior = _load_yaml(
-        FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml"
-    )
-    (tmp_path / "prior.yaml").write_text(
-        yaml.safe_dump(prior, sort_keys=False),
-        encoding="utf-8",
-    )
-
-    decision = evaluate_autonomy(
-        message,
-        config,
-        audit_dir=tmp_path,
-        receiver="codex",
-    )
+    decision = _evaluate_continuation(tmp_path, message, prior)
 
     assert decision["decision"] == "auto_accepted"
     assert decision["continuation_grant"]["standing_grant_found"] is True
@@ -1333,26 +1290,10 @@ def test_standing_grant_matches_conversation_beyond_immediate_parent(
 
 
 def test_standing_grant_does_not_cross_senders(tmp_path: Path) -> None:
-    config = _load_yaml(
-        FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml"
-    )
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
+    message, prior = _continuation_case()
     message["from"] = "claude"
     message["id"] = "msg-20260526042500-claude-continuation"
-    prior = _load_yaml(
-        FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml"
-    )
-    (tmp_path / "prior.yaml").write_text(
-        yaml.safe_dump(prior, sort_keys=False),
-        encoding="utf-8",
-    )
-
-    decision = evaluate_autonomy(
-        message,
-        config,
-        audit_dir=tmp_path,
-        receiver="codex",
-    )
+    decision = _evaluate_continuation(tmp_path, message, prior)
 
     assert decision["decision"] == "paused"
     assert decision["reason_codes"][0] == "continuation_grant_missing_approval"
@@ -1361,25 +1302,9 @@ def test_standing_grant_does_not_cross_senders(tmp_path: Path) -> None:
 def test_followup_created_before_human_approval_cannot_use_grant(
     tmp_path: Path,
 ) -> None:
-    config = _load_yaml(
-        FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml"
-    )
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
+    message, prior = _continuation_case()
     message["created_at_utc"] = "2026-05-26T04:11:00Z"
-    prior = _load_yaml(
-        FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml"
-    )
-    (tmp_path / "prior.yaml").write_text(
-        yaml.safe_dump(prior, sort_keys=False),
-        encoding="utf-8",
-    )
-
-    decision = evaluate_autonomy(
-        message,
-        config,
-        audit_dir=tmp_path,
-        receiver="codex",
-    )
+    decision = _evaluate_continuation(tmp_path, message, prior)
 
     assert decision["decision"] == "paused"
     assert decision["reason_codes"][0] == "continuation_grant_missing_approval"
@@ -1388,25 +1313,9 @@ def test_followup_created_before_human_approval_cannot_use_grant(
 def test_prior_standing_grant_does_not_require_sender_to_repeat_request(
     tmp_path: Path,
 ) -> None:
-    config = _load_yaml(
-        FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml"
-    )
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
+    message, prior = _continuation_case()
     message["body"] = message["body"].split("\n  continuation_grants:", 1)[0]
-    prior = _load_yaml(
-        FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml"
-    )
-    (tmp_path / "prior.yaml").write_text(
-        yaml.safe_dump(prior, sort_keys=False),
-        encoding="utf-8",
-    )
-
-    decision = evaluate_autonomy(
-        message,
-        config,
-        audit_dir=tmp_path,
-        receiver="codex",
-    )
+    decision = _evaluate_continuation(tmp_path, message, prior)
 
     assert decision["decision"] == "auto_accepted"
     assert decision["continuation_grant"]["request_present"] is False
@@ -1414,28 +1323,12 @@ def test_prior_standing_grant_does_not_require_sender_to_repeat_request(
 
 
 def test_followup_declared_files_outside_grant_repauses(tmp_path: Path) -> None:
-    config = _load_yaml(
-        FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml"
-    )
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
+    message, prior = _continuation_case()
     message["body"] = message["body"].replace(
         "expected_files_touched: 1",
         "expected_files_touched: 4",
     )
-    prior = _load_yaml(
-        FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml"
-    )
-    (tmp_path / "prior.yaml").write_text(
-        yaml.safe_dump(prior, sort_keys=False),
-        encoding="utf-8",
-    )
-
-    decision = evaluate_autonomy(
-        message,
-        config,
-        audit_dir=tmp_path,
-        receiver="codex",
-    )
+    decision = _evaluate_continuation(tmp_path, message, prior)
 
     assert decision["decision"] == "paused"
     assert decision["reason_codes"] == ["continuation_grant_scope_exceeded"]
@@ -1502,6 +1395,7 @@ def test_declared_intent_fields_breach_without_realized_effects() -> None:
     assert checkpoint["declaration_errors"] == ["task_profile.destructive_ops"]
     assert checkpoint["breach_basis"] == "declared_intent"
     assert not any(checkpoint["side_effects_actual"].values())
+    assert checkpoint["predicted_risk_materialized"] is False
     assert UTC_RE.match(checkpoint["paused_at_utc"])
 
 
@@ -1633,22 +1527,6 @@ def test_declared_intent_rejects_grant_covered_field() -> None:
         )
 
 
-def test_declared_intent_defaults_materialization_false() -> None:
-    # The docs example omits predicted_risk_materialized: caught before
-    # materialization means the metric is false, not breach-derived true.
-    checkpoint = evaluate_threshold_checkpoint(
-        _envelope(),
-        {"present": False},
-        {
-            "actual_minutes": 1,
-            "actual_files_touched": 0,
-            "declared_intent_fields": ["task_profile.destructive_ops"],
-        },
-    )
-    assert checkpoint["breached"] is True
-    assert checkpoint["predicted_risk_materialized"] is False
-
-
 def test_declared_intent_rejects_materialized_true() -> None:
     with pytest.raises(ValueError, match="predicted_risk_materialized"):
         evaluate_threshold_checkpoint(
@@ -1720,10 +1598,7 @@ def test_declared_merge_with_covering_grant_auto_accepts(
     # The documented one-human-pass flow: first admission paused with
     # merges_pr_pause, the human approved a continuation grant covering
     # merges_pr, and the follow-up that literally says "merge" is admitted.
-    config = _load_yaml(
-        FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml"
-    )
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
+    message, prior = _continuation_case()
     message["body"] = message["body"].replace(
         "Continue the already approved review-loop branch work.",
         "Merge the approved review-loop branch once checks pass.",
@@ -1736,9 +1611,6 @@ def test_declared_merge_with_covering_grant_auto_accepts(
         "\n  commits_changes: true",
         "\n  commits_changes: true\n  merges_pr: true",
     )
-    prior = _load_yaml(
-        FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml"
-    )
     grant = prior["result"]["human_outcome"]["grant"]
     for scope in (
         prior["task_profile"]["continuation_grants"][
@@ -1748,17 +1620,7 @@ def test_declared_merge_with_covering_grant_auto_accepts(
         grant["granted_scope"],
     ):
         scope["merges_pr"] = True
-    (tmp_path / "prior.yaml").write_text(
-        yaml.safe_dump(prior, sort_keys=False),
-        encoding="utf-8",
-    )
-
-    decision = evaluate_autonomy(
-        message,
-        config,
-        audit_dir=tmp_path,
-        receiver="codex",
-    )
+    decision = _evaluate_continuation(tmp_path, message, prior)
 
     assert decision["decision"] == "auto_accepted"
     assert {
@@ -2028,16 +1890,12 @@ def test_written_record_stamps_normalized_env_model(
     monkeypatch.setenv(RUNTIME_MODEL_ENV_VAR, "Claude-Fable-5[1m]")
     monkeypatch.setenv(RUNTIME_EFFORT_ENV_VAR, "XHigh")
     audit_dir = tmp_path / "audit" / "autonomy_decisions"
-    assert autonomy_main([
-        "--config",
-        str(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml"),
-        "--message",
-        str(FIXTURE_ROOT / "messages" / "clean_task.yaml"),
-        "--audit-dir",
-        str(audit_dir),
-        "--receiver",
-        "claude",
-    ]) == 0
+    assert _run_gate_cli(
+        FIXTURE_ROOT / "configs" / "auto_review_standard.yaml",
+        FIXTURE_ROOT / "messages" / "clean_task.yaml",
+        audit_dir,
+        receiver="claude",
+    ) == 0
     capsys.readouterr()
     (audit_path,) = audit_dir.glob("*.yaml")
     runtime = _load_yaml(audit_path)["runtime"]
@@ -2061,16 +1919,12 @@ def test_written_record_never_carries_silent_null_model(
     # the writer records null-with-reason rather than inventing a value.
     monkeypatch.delenv(RUNTIME_MODEL_ENV_VAR, raising=False)
     audit_dir = tmp_path / "audit" / "autonomy_decisions"
-    assert autonomy_main([
-        "--config",
-        str(FIXTURE_ROOT / "configs" / "auto_review_standard.yaml"),
-        "--message",
-        str(FIXTURE_ROOT / "messages" / "clean_task.yaml"),
-        "--audit-dir",
-        str(audit_dir),
-        "--receiver",
-        "claude",
-    ]) == 0
+    assert _run_gate_cli(
+        FIXTURE_ROOT / "configs" / "auto_review_standard.yaml",
+        FIXTURE_ROOT / "messages" / "clean_task.yaml",
+        audit_dir,
+        receiver="claude",
+    ) == 0
     capsys.readouterr()
     (audit_path,) = audit_dir.glob("*.yaml")
     runtime = _load_yaml(audit_path)["runtime"]
@@ -2790,12 +2644,6 @@ _THREAD_TYPES = (
 )
 
 
-def _thread_config() -> Dict[str, Any]:
-    return _load_yaml(
-        FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml"
-    )
-
-
 def _thread_scope(**overrides: Any) -> Dict[str, Any]:
     scope = {
         "allowed_types": list(_THREAD_TYPES),
@@ -2871,12 +2719,6 @@ def _thread_message(
         message["body"] = yaml.safe_dump(body, sort_keys=False)
     message.update(overrides)
     return message
-
-
-def _write_thread_audit(tmp_path: Path, audit: Dict[str, Any], name: str) -> None:
-    (tmp_path / name).write_text(
-        yaml.safe_dump(audit, sort_keys=False), encoding="utf-8"
-    )
 
 
 def _write_thread_grant_audit(
@@ -3543,19 +3385,6 @@ def test_stored_legacy_scope_needs_fresh_bounded_grant(
 # ── evaluation identity and supersession ─────────────────────────────────
 
 
-def _run_gate_cli(config_path: Path, message_path: Path, audit_dir: Path) -> int:
-    return autonomy_main([
-        "--config",
-        str(config_path),
-        "--message",
-        str(message_path),
-        "--audit-dir",
-        str(audit_dir),
-        "--receiver",
-        "codex",
-    ])
-
-
 def test_audit_record_carries_evaluation_identity(tmp_path: Path) -> None:
     config_path = FIXTURE_ROOT / "configs" / "auto_review_standard.yaml"
     message_path = FIXTURE_ROOT / "messages" / "ambiguous_scope.yaml"
@@ -3628,11 +3457,9 @@ def test_amended_message_supersedes_prior_evaluation(
     assert decision["supersedes_evaluation_id"] == first["evaluation_id"]
 
 
-# ── round-1 review regressions (F-001, F-006) ────────────────────────────
-
-
-def _minimal_paused_decision(message_sha: str) -> Dict[str, Any]:
-    return {
+def _persist_paused(audit_dir: Path, message_sha: str) -> Dict[str, Any]:
+    # A realistic paused decision for one synthetic message across several writes.
+    decision = {
         "decision": "paused",
         "mode": "auto_review",
         "reason_codes": ["estimated_minutes_exceeds_threshold"],
@@ -3647,6 +3474,11 @@ def _minimal_paused_decision(message_sha: str) -> Dict[str, Any]:
             "completion_kind": "admission_paused",
         },
     }
+    return gate.persist_evaluation(
+        audit_dir, decision, config={},
+        message={"id": decision["message_id"], "subject": "race"},
+        message_path=Path("/dev/null"), policy_path=Path("/dev/null"), receiver="codex",
+    )
 
 
 def test_persist_evaluation_serializes_logical_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3655,41 +3487,24 @@ def test_persist_evaluation_serializes_logical_identity(tmp_path: Path, monkeypa
     The sleep after the prior scan guarantees the scans overlap unless the
     whole scan/write/supersede sequence is serialized by logical identity.
     """
-    import threading
-    import time
-
-    import autonomy_gate
+    from concurrent.futures import ThreadPoolExecutor
 
     audit_dir = tmp_path / "autonomy_decisions"
-    message = {"id": "msg-20260801010000-alice-race", "subject": "race"}
-
-    real_scan = autonomy_gate.find_prior_evaluations
+    real_scan = gate.find_prior_evaluations
 
     def slow_scan(*args: Any, **kwargs: Any) -> Any:
         result = real_scan(*args, **kwargs)
         time.sleep(0.15)
         return result
 
-    monkeypatch.setattr(autonomy_gate, "find_prior_evaluations", slow_scan)
+    monkeypatch.setattr(gate, "find_prior_evaluations", slow_scan)
 
-    outcomes: Dict[str, Dict[str, Any]] = {}
-
-    def run(sha: str) -> None:
-        outcomes[sha] = autonomy_gate.persist_evaluation(
-            audit_dir,
-            _minimal_paused_decision(sha),
-            config={},
-            message=message,
-            message_path=Path("/dev/null"),
-            policy_path=Path("/dev/null"),
-            receiver="codex",
-        )
-
-    threads = [threading.Thread(target=run, args=(sha,)) for sha in ("aa11", "bb22")]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [
+            pool.submit(_persist_paused, audit_dir, sha) for sha in ("aa11", "bb22")
+        ]
+        for write in writes:
+            write.result()
 
     records = [
         yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -3705,20 +3520,8 @@ def test_persist_evaluation_serializes_logical_identity(tmp_path: Path, monkeypa
 
 def test_persist_evaluation_adopt_self_heals_crashed_transaction(tmp_path: Path) -> None:
     """Adoption supersedes a live prior left behind by a crashed writer."""
-    import autonomy_gate
-
     audit_dir = tmp_path / "autonomy_decisions"
-    message = {"id": "msg-20260801010000-alice-race", "subject": "race"}
-
-    first = autonomy_gate.persist_evaluation(
-        audit_dir,
-        _minimal_paused_decision("aa11"),
-        config={},
-        message=message,
-        message_path=Path("/dev/null"),
-        policy_path=Path("/dev/null"),
-        receiver="codex",
-    )
+    first = _persist_paused(audit_dir, "aa11")
     # Simulate the crashed half-transaction: a second different-byte record
     # written without its predecessor ever being superseded.
     stale_path = Path(first["audit_path"])
@@ -3729,15 +3532,7 @@ def test_persist_evaluation_adopt_self_heals_crashed_transaction(tmp_path: Path)
     crashed_path = audit_dir / "20990101T000000Z_msg-crashed.yaml"
     crashed_path.write_text(yaml.safe_dump(crashed, sort_keys=False), encoding="utf-8")
 
-    outcome = autonomy_gate.persist_evaluation(
-        audit_dir,
-        _minimal_paused_decision("bb22"),
-        config={},
-        message=message,
-        message_path=Path("/dev/null"),
-        policy_path=Path("/dev/null"),
-        receiver="codex",
-    )
+    outcome = _persist_paused(audit_dir, "bb22")
     assert outcome["action"] == "adopted"
     assert outcome["evaluation_id"] == "eval-00000000000000bb"
     healed = yaml.safe_load(stale_path.read_text(encoding="utf-8"))
@@ -3768,8 +3563,6 @@ def test_persist_evaluation_fails_closed_on_malformed_predecessor(tmp_path: Path
     predecessor evidence stays live — partial success recreates exactly
     the duplicate-live shape the transaction exists to prevent.
     """
-    import autonomy_gate
-
     audit_dir = tmp_path / "autonomy_decisions"
     audit_dir.mkdir(parents=True)
     malformed = audit_dir / "20260801T010000Z_msg-race.yaml"
@@ -3792,15 +3585,7 @@ def test_persist_evaluation_fails_closed_on_malformed_predecessor(tmp_path: Path
     original = malformed.read_bytes()
 
     with pytest.raises(ValueError, match="logical-identity transaction failed"):
-        autonomy_gate.persist_evaluation(
-            audit_dir,
-            _minimal_paused_decision("bb22"),
-            config={},
-            message={"id": "msg-20260801010000-alice-race", "subject": "race"},
-            message_path=Path("/dev/null"),
-            policy_path=Path("/dev/null"),
-            receiver="codex",
-        )
+        _persist_paused(audit_dir, "bb22")
     assert malformed.read_bytes() == original
     remaining = sorted(path.name for path in audit_dir.glob("*.yaml"))
     assert remaining == [malformed.name]
@@ -3815,20 +3600,8 @@ def test_persist_evaluation_oserror_after_write_rolls_back_successor(
     live next to the never-closed predecessor — two live evaluations for
     one logical identity.
     """
-    import autonomy_gate
-
     audit_dir = tmp_path / "autonomy_decisions"
-    message = {"id": "msg-20260801010000-alice-race", "subject": "race"}
-
-    first = autonomy_gate.persist_evaluation(
-        audit_dir,
-        _minimal_paused_decision("aa11"),
-        config={},
-        message=message,
-        message_path=Path("/dev/null"),
-        policy_path=Path("/dev/null"),
-        receiver="codex",
-    )
+    first = _persist_paused(audit_dir, "aa11")
     predecessor_path = Path(first["audit_path"])
     original = predecessor_path.read_bytes()
 
@@ -3836,18 +3609,10 @@ def test_persist_evaluation_oserror_after_write_rolls_back_successor(
         raise OSError("disk full")
 
     monkeypatch.setattr(
-        autonomy_gate, "_supersede_audit_record_locked", broken_supersede
+        gate, "_supersede_audit_record_locked", broken_supersede
     )
     with pytest.raises(ValueError, match="pre-call state restored"):
-        autonomy_gate.persist_evaluation(
-            audit_dir,
-            _minimal_paused_decision("bb22"),
-            config={},
-            message=message,
-            message_path=Path("/dev/null"),
-            policy_path=Path("/dev/null"),
-            receiver="codex",
-        )
+        _persist_paused(audit_dir, "bb22")
     assert predecessor_path.read_bytes() == original
     remaining = sorted(path.name for path in audit_dir.glob("*.yaml"))
     assert remaining == [predecessor_path.name]
@@ -3862,20 +3627,8 @@ def test_persist_evaluation_partial_supersession_restores_all(
     superseded_by an evaluation that no longer exists — the dangling
     link the sweep flags as superseded_missing_successor.
     """
-    import autonomy_gate
-
     audit_dir = tmp_path / "autonomy_decisions"
-    message = {"id": "msg-20260801010000-alice-race", "subject": "race"}
-
-    first = autonomy_gate.persist_evaluation(
-        audit_dir,
-        _minimal_paused_decision("aa11"),
-        config={},
-        message=message,
-        message_path=Path("/dev/null"),
-        policy_path=Path("/dev/null"),
-        receiver="codex",
-    )
+    first = _persist_paused(audit_dir, "aa11")
     first_path = Path(first["audit_path"])
     stale = yaml.safe_load(first_path.read_text(encoding="utf-8"))
     crashed = dict(stale)
@@ -3886,7 +3639,7 @@ def test_persist_evaluation_partial_supersession_restores_all(
     original_first = first_path.read_bytes()
     original_crashed = crashed_path.read_bytes()
 
-    real_supersede = autonomy_gate._supersede_audit_record_locked
+    real_supersede = gate._supersede_audit_record_locked
     calls = {"count": 0}
 
     def flaky_supersede(path: Path, **kwargs: Any) -> None:
@@ -3896,18 +3649,10 @@ def test_persist_evaluation_partial_supersession_restores_all(
         real_supersede(path, **kwargs)
 
     monkeypatch.setattr(
-        autonomy_gate, "_supersede_audit_record_locked", flaky_supersede
+        gate, "_supersede_audit_record_locked", flaky_supersede
     )
     with pytest.raises(ValueError, match="pre-call state restored"):
-        autonomy_gate.persist_evaluation(
-            audit_dir,
-            _minimal_paused_decision("bb22"),
-            config={},
-            message=message,
-            message_path=Path("/dev/null"),
-            policy_path=Path("/dev/null"),
-            receiver="codex",
-        )
+        _persist_paused(audit_dir, "bb22")
     assert calls["count"] == 2
     assert first_path.read_bytes() == original_first
     assert crashed_path.read_bytes() == original_crashed
@@ -3929,21 +3674,10 @@ def test_persist_evaluation_serializes_with_per_record_writer(
     import threading
     import time
 
-    import autonomy_gate
     from _oacp_constants import atomic_replace_yaml, locked_audit
 
     audit_dir = tmp_path / "autonomy_decisions"
-    message = {"id": "msg-20260801010000-alice-race", "subject": "race"}
-
-    first = autonomy_gate.persist_evaluation(
-        audit_dir,
-        _minimal_paused_decision("aa11"),
-        config={},
-        message=message,
-        message_path=Path("/dev/null"),
-        policy_path=Path("/dev/null"),
-        receiver="codex",
-    )
+    first = _persist_paused(audit_dir, "aa11")
     first_path = Path(first["audit_path"])
     crashed = dict(yaml.safe_load(first_path.read_text(encoding="utf-8")))
     crashed["message_sha256"] = "cc33"
@@ -3951,7 +3685,7 @@ def test_persist_evaluation_serializes_with_per_record_writer(
     crashed_path = audit_dir / "20990101T000000Z_msg-crashed.yaml"
     crashed_path.write_text(yaml.safe_dump(crashed, sort_keys=False), encoding="utf-8")
 
-    real_supersede = autonomy_gate._supersede_audit_record_locked
+    real_supersede = gate._supersede_audit_record_locked
     writer_started = threading.Event()
     writer_done = threading.Event()
 
@@ -3980,18 +3714,10 @@ def test_persist_evaluation_serializes_with_per_record_writer(
         raise ValueError("second predecessor write refused")
 
     monkeypatch.setattr(
-        autonomy_gate, "_supersede_audit_record_locked", flaky_supersede
+        gate, "_supersede_audit_record_locked", flaky_supersede
     )
     with pytest.raises(ValueError, match="pre-call state restored"):
-        autonomy_gate.persist_evaluation(
-            audit_dir,
-            _minimal_paused_decision("bb22"),
-            config={},
-            message=message,
-            message_path=Path("/dev/null"),
-            policy_path=Path("/dev/null"),
-            receiver="codex",
-        )
+        _persist_paused(audit_dir, "bb22")
     writer.join(timeout=5)
     assert writer_done.is_set()
     final = yaml.safe_load(first_path.read_text(encoding="utf-8"))
@@ -4013,21 +3739,10 @@ def test_persist_evaluation_successor_writer_serializes_with_rollback(
     import threading
     import time
 
-    import autonomy_gate
     from _oacp_constants import atomic_replace_yaml, locked_audit
 
     audit_dir = tmp_path / "autonomy_decisions"
-    message = {"id": "msg-20260801010000-alice-race", "subject": "race"}
-
-    first = autonomy_gate.persist_evaluation(
-        audit_dir,
-        _minimal_paused_decision("aa11"),
-        config={},
-        message=message,
-        message_path=Path("/dev/null"),
-        policy_path=Path("/dev/null"),
-        receiver="codex",
-    )
+    first = _persist_paused(audit_dir, "aa11")
     predecessor_path = Path(first["audit_path"])
     original = predecessor_path.read_bytes()
 
@@ -4069,18 +3784,10 @@ def test_persist_evaluation_successor_writer_serializes_with_rollback(
         raise ValueError("predecessor write refused")
 
     monkeypatch.setattr(
-        autonomy_gate, "_supersede_audit_record_locked", failing_supersede
+        gate, "_supersede_audit_record_locked", failing_supersede
     )
     with pytest.raises(ValueError, match="pre-call state restored"):
-        autonomy_gate.persist_evaluation(
-            audit_dir,
-            _minimal_paused_decision("bb22"),
-            config={},
-            message=message,
-            message_path=Path("/dev/null"),
-            policy_path=Path("/dev/null"),
-            receiver="codex",
-        )
+        _persist_paused(audit_dir, "bb22")
     threads[0].join(timeout=5)
     assert writer_done.is_set()
     assert writer_outcome["committed"] is False
@@ -4359,22 +4066,17 @@ def _granted_thread_case(
 ) -> Dict[str, Any]:
     """Evaluate the continuation fixture with a profile-declared reply against
     a standing grant whose scope omits, denies, or permits the reply."""
-    config = _load_yaml(FIXTURE_ROOT / "configs" / "auto_review_continuation_enabled.yaml")
-    message = _load_yaml(FIXTURE_ROOT / "messages" / "continuation_grant.yaml")
+    message, prior = _continuation_case()
     marker = "  sends_oacp_reply_only: false\n"
     assert marker in message["body"]
     message["body"] = message["body"].replace(
         marker, marker + f"  sends_oacp_reply: {str(profile_reply).lower()}\n", 1
     )
-    prior = _load_yaml(FIXTURE_ROOT / "audits" / "prior_thread_grant_approved.yaml")
     if grant_reply is not None:
         grant = prior["result"]["human_outcome"]["grant"]
         grant["granted_scope"]["sends_oacp_reply"] = grant_reply
         grant["requested_scope"]["sends_oacp_reply"] = grant_reply
-    (tmp_path / "prior.yaml").write_text(
-        yaml.safe_dump(prior, sort_keys=False), encoding="utf-8"
-    )
-    return evaluate_autonomy(message, config, audit_dir=tmp_path, receiver="codex")
+    return _evaluate_continuation(tmp_path, message, prior)
 
 
 @pytest.mark.parametrize("grant_reply", [None, False])

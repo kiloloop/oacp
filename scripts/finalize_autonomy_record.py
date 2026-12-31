@@ -34,7 +34,7 @@ import math
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -53,9 +53,9 @@ from autonomy_gate import (
     PINNED_COMPLETION_KINDS,
     REAUTH_GOVERNING_CHANNELS,
     _actual_side_effects,
+    _prior_evaluation_id,
     envelope_covers_effect,
     evaluate_threshold_checkpoint,
-    evaluation_identity,
     is_evaluation_of,
     load_yaml_strict,
     normalize_continuation_scope,
@@ -64,7 +64,7 @@ from autonomy_gate import (
     resolve_runtime_block,
     valid_private_review,
 )
-from record_autonomy_outcome import GRANT_DECISIONS, HUMAN_DECISIONS
+from record_autonomy_outcome import GRANT_DECISIONS, HUMAN_DECISIONS, completion_field
 
 __all__ = [
     "DuplicateKeyError",
@@ -709,18 +709,7 @@ def _active_minutes(
 
 
 def _is_closed(record: Dict[str, Any]) -> bool:
-    """A record is closed once it carries completion evidence.
-
-    The evidence is ``completed_at_utc``, which only terminal finalization
-    writes. An auto-accepted admission is born ``pending`` and stays open
-    until then; a ``done`` record with no completion stamp is a legacy
-    receipt born ``done`` under the pre-0.5.2 admission shape and is still
-    open to exactly one finalization. ``error`` and ``cancelled`` close
-    unconditionally, as does ``superseded`` (authority transferred).
-    """
-    if _result_block(record).get("final_state") in {"superseded", "error", "cancelled"}:
-        return True
-    return bool(_result_block(record).get("completed_at_utc"))
+    return completion_field(_result_block(record)) is not None
 
 
 def _human_outcome_recorded(record: Dict[str, Any]) -> bool:
@@ -897,299 +886,49 @@ def _finalize_message_supersession(audit_path, record, message_path, now_utc):
     return updated, False
 
 
-def validate_audit_record(
-    record: Dict[str, Any],
-    *,
-    source: str = "<record>",
-) -> List[Dict[str, str]]:
-    """Return pinned integrity findings for one parsed audit record."""
-    findings: List[Dict[str, str]] = []
-    result = _result_block(record)
-    checkpoint = _checkpoint_block(record)
-    schema = record.get("schema_version")
-    decision = record.get("decision")
-    kind = result.get("completion_kind")
-    state = result.get("final_state")
-
-    if state == "superseded":
-        if "superseded_by_message" in result:
-            error = _message_supersession_error(record)
-            if error:
-                findings.append(_finding("superseded_missing_successor", f"{source}: {error}"))
-            return findings
-        # Closed history: authority transferred to the successor, and the
-        # record left the live corpus — collectors and duplicate detection
-        # exclude it, and legacy off-enum vocabulary preserved inside it is
-        # exactly what the supersession repair is for. The one invariant
-        # that must hold is the successor chain itself.
-        successor = record.get("superseded_by_evaluation_id")
-        if not isinstance(successor, str) or not _EVALUATION_ID_RE.fullmatch(successor):
-            findings.append(_finding(
-                "superseded_missing_successor",
-                f"{source}: superseded record names no well-formed "
-                f"superseded_by_evaluation_id (found {successor!r})",
-            ))
-        return findings
-
-    if kind is None:
-        if isinstance(schema, int) and schema >= AUTONOMY_AUDIT_SCHEMA_VERSION:
-            findings.append(_finding(
-                "missing_completion_kind",
-                f"{source}: schema-v{schema} record has no result.completion_kind",
-            ))
-    elif kind not in PINNED_COMPLETION_KINDS:
-        mapped = LEGACY_COMPLETION_KIND_MAP.get(str(kind))
-        hint = (
-            f"; canonical mapping: {mapped}" if mapped else "; no canonical mapping"
-        )
-        findings.append(_finding(
-            "off_enum_completion_kind",
-            f"{source}: completion_kind {kind!r} is off-enum{hint} — close via "
-            "supersession, never by rewriting history",
-        ))
-
-    if state not in VALID_FINAL_STATES:
-        mapped_state = LEGACY_FINAL_STATE_MAP.get(str(state))
-        hint = (
-            f"; canonical mapping: {mapped_state}"
-            if mapped_state
-            else "; no canonical mapping"
-        )
-        findings.append(_finding(
-            "off_enum_final_state",
-            f"{source}: final_state {state!r} is off-enum{hint}",
-        ))
-
-    if kind in PINNED_COMPLETION_KINDS and decision in {"auto_accepted", "paused"}:
-        coherent = {
-            "auto_accepted": {"auto_accepted", "checkpoint_paused"},
-            "paused": {"admission_paused", "checkpoint_paused", "config_malformed"},
-        }[str(decision)]
-        if kind not in coherent:
-            findings.append(_finding(
-                "decision_kind_incoherent",
-                f"{source}: decision {decision!r} cannot carry "
-                f"completion_kind {kind!r}",
-            ))
-
-    completed_at = result.get("completed_at_utc")
-    if decision == "auto_accepted" and state == "done" and not completed_at:
-        # The pre-0.5.2 evaluator wrote auto-accepted admissions born `done`
-        # with no completion stamp; `done` is now only ever the finalizer's
-        # stamped write, so this shape is a legacy receipt that was never
-        # finalized — flagged, never rewritten, still open to one finalize.
-        findings.append(_finding(
-            "legacy_born_done_unfinalized",
-            f"{source}: auto-accepted record born done with no "
-            "completed_at_utc — legacy admission shape, never finalized",
-        ))
-    clock_endpoint = completed_at or (
-        checkpoint.get("completed_at_utc") if "clock_adjustments" in result else None
-    )
-    try:
-        _adjustment_intervals(record, result.get("work_started_at_utc"), clock_endpoint)
-    except ValueError as exc:
-        findings.append(_finding("invalid_clock_adjustments", f"{source}: {exc}"))
-    try:
-        _pause_intervals(record, result.get("work_started_at_utc"), clock_endpoint)
-    except ValueError as exc:
-        findings.append(_finding("invalid_pause_intervals", f"{source}: {exc}"))
-    stored_reauth = checkpoint.get("reauthorization")
-    stored_reauth = stored_reauth if isinstance(stored_reauth, dict) else {}
-    if (
-        checkpoint.get("breached") is True
-        and stored_reauth.get("disposition") == "resumed"
-        and _clear_precedes_pause(checkpoint)
-        and _effective_clear(result) is None
-    ):
-        # The stuck shape: the only recorded answer claims a clear earlier
-        # than the pause it names, and nothing else answered that pause.
-        findings.append(_finding(
-            "checkpoint_clear_precedes_pause",
-            f"{source}: threshold_checkpoint.reauthorization clears the pause at "
-            f"{stored_reauth.get('cleared_paused_at_utc') or stored_reauth.get('decided_at_utc')} "
-            f"before it was stamped at {checkpoint.get('paused_at_utc')} — the "
-            "clear is void and the pause reads as unanswered; re-run --checkpoint "
-            "with the scoped answer (recorded at the pause stamp) or a fresh "
-            "answer to repair it",
-        ))
-    if state == "cancelled":
-        findings.extend(
-            _finding("invalid_cancellation", f"{source}: {detail}")
-            for detail in _cancellation_errors(record)
-        )
-    elif any(key in result for key in ("cancelled_by", "cancelled_at_utc", "deliverables_landed", "reason")):
-        findings.append(_finding(
-            "invalid_cancellation", f"{source}: cancellation evidence requires final_state cancelled",
-        ))
-    finalizer = result.get("finalizer")
-    canonical_writer = finalizer == FINALIZER_PROVENANCE
-    if finalizer is not None and not canonical_writer:
-        findings.append(_finding(
-            "invalid_finalizer_provenance",
-            f"{source}: result.finalizer {finalizer!r} is not the pinned "
-            "canonical writer marker",
-        ))
-    if state in TERMINAL_FINAL_STATES:
-        if state != "cancelled" and checkpoint.get("action") == "paused_for_reauthorization":
-            findings.append(_finding(
-                "paused_terminal_checkpoint_action",
-                f"{source}: final_state {state!r} with threshold_checkpoint."
-                "action still paused_for_reauthorization — reconcile at "
-                "finalization",
-            ))
-        if state == "done" and completed_at:
-            if decision == "paused" and not _human_outcome_recorded(record):
-                findings.append(_finding(
-                    "terminal_paused_without_outcome",
-                    f"{source}: paused admission finalized done without a "
-                    "recorded human outcome",
-                ))
-            if kind == "checkpoint_paused" and not _checkpoint_resolved(record):
-                findings.append(_finding(
-                    "terminal_paused_without_outcome",
-                    f"{source}: checkpoint-paused record finalized done "
-                    "without a resumed re-authorization or post-pause "
-                    "human outcome",
-                ))
-        if state == "done" and completed_at:
-            # In-flight work is `pending`, so a completed record without
-            # numeric actuals never recorded them. The canonical finalizer
-            # refuses that shape at write time; its marker on such a record
-            # is an integrity error, an unmarked one is a legacy receipt.
-            for key in CANONICAL_NUMERIC_AXES:
-                value = result.get(key)
-                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                    findings.append(_finding(
-                        "canonical_writer_missing_actuals"
-                        if canonical_writer
-                        else "terminal_missing_actuals",
-                        f"{source}: completed record has no usable result.{key}"
-                        + (
-                            " despite claiming the canonical finalizer"
-                            if canonical_writer
-                            else " (legacy receipt; flag without rewriting history)"
-                        ),
-                    ))
-    elif state in LIVE_FINAL_STATES and completed_at:
-        findings.append(_finding(
-            "paused_terminal_completed",
-            f"{source}: final_state {state!r} but result.completed_at_utc is "
-            "set — the run ended without a terminal state",
-        ))
-
-    started_at = result.get("work_started_at_utc")
-    if started_at is None and completed_at is not None and state in {"done", "error"}:
-        code = (
-            "canonical_writer_missing_work_started_at"
-            if canonical_writer
-            else "terminal_missing_work_started_at"
-        )
-        findings.append(_finding(
-            code,
-            f"{source}: completed record has no result.work_started_at_utc"
-            + (
-                " despite claiming the canonical finalizer"
-                if canonical_writer
-                else " (legacy receipt; flag without rewriting history)"
-            ),
-        ))
-    elif (
-        started_at is None
-        and canonical_writer
-        and checkpoint.get("evaluated") is True
-    ):
-        findings.append(_finding(
-            "canonical_writer_missing_work_started_at",
-            f"{source}: checkpoint written by the canonical finalizer has no "
-            "result.work_started_at_utc",
-        ))
-    if started_at is not None:
-        started = _parse_utc(started_at)
-        admission = _parse_utc(record.get("created_at_utc"))
-        if started is None:
-            findings.append(_finding(
-                "actual_minutes_inconsistent",
-                f"{source}: result.work_started_at_utc {started_at!r} is "
-                "not a YYYY-MM-DDTHH:MM:SSZ timestamp",
-            ))
-        else:
-            if admission is not None and started < admission:
-                findings.append(_finding(
-                    "work_started_before_admission",
-                    f"{source}: result.work_started_at_utc {started_at!r} "
-                    f"precedes admission at {record.get('created_at_utc')!r}",
-                ))
-            actual_minutes = result.get("actual_minutes")
-            if (
-                clock_endpoint is not None
-                and isinstance(actual_minutes, int)
-                and not isinstance(actual_minutes, bool)
-            ):
-                try:
-                    derived_minutes = _active_minutes(
-                        record, started_at, clock_endpoint
-                    )
-                except ValueError as exc:
-                    findings.append(_finding(
-                        "actual_minutes_inconsistent",
-                        f"{source}: cannot validate result.actual_minutes "
-                        f"against its work clock — {exc}",
-                    ))
-                else:
-                    if abs(actual_minutes - derived_minutes) > 1:
-                        findings.append(_finding(
-                            "actual_minutes_inconsistent",
-                            f"{source}: result.actual_minutes {actual_minutes} "
-                            f"differs from the work clock ({derived_minutes}) "
-                            "by more than one minute",
-                        ))
-
-    if checkpoint.get("breached") is True and not checkpoint.get("breached_fields"):
-        findings.append(_finding(
+def _check_checkpoint_axes(
+    checkpoint: Dict[str, Any], report: Callable[[str, str], None],
+) -> None:
+    breached = checkpoint.get("breached") is True
+    if breached and not checkpoint.get("breached_fields"):
+        report(
             "breached_empty_fields",
-            f"{source}: threshold_checkpoint.breached is true with an empty "
+            "threshold_checkpoint.breached is true with an empty "
             "breached_fields list",
-        ))
+        )
+    breached_axes = set()
     for list_key in ("breached_fields", "declaration_errors"):
         entries = checkpoint.get(list_key)
         if not isinstance(entries, list):
             continue
         for entry in entries:
-            if str(entry) not in CANONICAL_CHECKPOINT_AXES:
-                findings.append(_finding(
+            axis = str(entry)
+            breached_axes.add(axis)
+            if axis not in CANONICAL_CHECKPOINT_AXES:
+                report(
                     "noncanonical_checkpoint_axis",
-                    f"{source}: threshold_checkpoint.{list_key} entry "
+                    f"threshold_checkpoint.{list_key} entry "
                     f"{entry!r} is not a canonical realized-axis name",
-                ))
+                )
 
     # The breach-basis grammar is enforced on read-back, not only when the
     # evaluator writes it: a persisted record is durable ledger evidence,
     # and validate/finalize/doctor must not certify an off-vocabulary or
     # misplaced basis. A null basis on a breached checkpoint is tolerated —
     # records written before the basis existed carry it.
-    breached = checkpoint.get("breached") is True
-    breached_fields = checkpoint.get("breached_fields")
-    declaration_errors = checkpoint.get("declaration_errors")
-    breached_axes = {
-        str(entry)
-        for entries in (breached_fields, declaration_errors)
-        if isinstance(entries, list)
-        for entry in entries
-    }
     basis = checkpoint.get("breach_basis")
     if basis is not None and basis not in BREACH_BASES:
-        findings.append(_finding(
+        report(
             "off_enum_breach_basis",
-            f"{source}: threshold_checkpoint.breach_basis {basis!r} is "
+            f"threshold_checkpoint.breach_basis {basis!r} is "
             f"off-enum (pinned: {', '.join(BREACH_BASES)})",
-        ))
+        )
     elif basis is not None and not breached:
-        findings.append(_finding(
+        report(
             "breach_basis_incoherent",
-            f"{source}: threshold_checkpoint.breach_basis {basis!r} on an "
+            f"threshold_checkpoint.breach_basis {basis!r} on an "
             "unbreached checkpoint",
-        ))
+        )
     elif basis is not None:
         # Mirror the evaluator's breach-source grammar: `declared_intent`
         # labels only a prospective task_profile.* correction with no
@@ -1220,18 +959,18 @@ def validate_audit_record(
                 f"breached fields carry prospective task_profile axes {prospective}"
             )
         if mismatch:
-            findings.append(_finding(
+            report(
                 "breach_basis_incoherent",
-                f"{source}: threshold_checkpoint.breach_basis {basis!r} does not "
+                f"threshold_checkpoint.breach_basis {basis!r} does not "
                 "match its breach source — " + "; ".join(mismatch),
-            ))
+            )
     sub_basis = checkpoint.get("breach_sub_basis")
     if sub_basis is not None and sub_basis not in BREACH_SUB_BASES:
-        findings.append(_finding(
+        report(
             "off_enum_breach_basis",
-            f"{source}: threshold_checkpoint.breach_sub_basis {sub_basis!r} "
+            f"threshold_checkpoint.breach_sub_basis {sub_basis!r} "
             f"is off-enum (pinned: {', '.join(BREACH_SUB_BASES)})",
-        ))
+        )
     elif sub_basis is not None:
         misplaced: List[str] = []
         if not breached:
@@ -1241,56 +980,304 @@ def validate_audit_record(
         if "actual_minutes" not in breached_axes:
             misplaced.append("actual_minutes is not among breached_fields")
         if misplaced:
-            findings.append(_finding(
+            report(
                 "breach_basis_incoherent",
-                f"{source}: threshold_checkpoint.breach_sub_basis "
+                "threshold_checkpoint.breach_sub_basis "
                 f"{sub_basis!r} cannot apply — " + "; ".join(misplaced),
-            ))
+            )
+
+
+def _valid_continuation(record: Dict[str, Any], grant: Dict[str, Any]) -> bool:
+    """Check the recorded envelope against its accepted continuation grant."""
+    envelope = record.get("scope_envelope")
+    if grant.get("decision") != "accepted" or not isinstance(envelope, dict):
+        return False
+    scope, error = normalize_continuation_scope(grant.get("scope"))
+    if error or scope is None or record.get("message_type") not in scope["allowed_types"]:
+        return False
+
+    for field, cap in (("estimated_minutes", "max_actual_minutes"),
+                       ("expected_files_touched", "max_actual_files_touched")):
+        value = envelope.get(field)
+        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= scope[cap]:
+            return False
+    for field in CONTINUATION_SIDE_EFFECT_FIELDS:
+        value = envelope.get(field, False)
+        if not isinstance(value, bool) or (value and not scope[field]):
+            return False
+    for field in LEGACY_PROFILE_BOOL_FIELDS:
+        value = envelope.get(field)
+        if not isinstance(value, bool) or (value and field != "external_side_effects"):
+            return False
+    return True
+
+
+def validate_audit_record(
+    record: Dict[str, Any],
+    *,
+    source: str = "<record>",
+) -> List[Dict[str, str]]:
+    """Return pinned integrity findings for one parsed audit record."""
+    findings: List[Dict[str, str]] = []
+
+    def report(code: str, detail: str) -> None:
+        findings.append(_finding(code, f"{source}: {detail}"))
+
+    result = _result_block(record)
+    checkpoint = _checkpoint_block(record)
+    schema = record.get("schema_version")
+    decision = record.get("decision")
+    kind = result.get("completion_kind")
+    state = result.get("final_state")
+
+    if state == "superseded":
+        if "superseded_by_message" in result:
+            error = _message_supersession_error(record)
+            if error:
+                report("superseded_missing_successor", error)
+            return findings
+        # Closed history: authority transferred to the successor, and the
+        # record left the live corpus — collectors and duplicate detection
+        # exclude it, and legacy off-enum vocabulary preserved inside it is
+        # exactly what the supersession repair is for. The one invariant
+        # that must hold is the successor chain itself.
+        successor = record.get("superseded_by_evaluation_id")
+        if not isinstance(successor, str) or not _EVALUATION_ID_RE.fullmatch(successor):
+            report(
+                "superseded_missing_successor",
+                "superseded record names no well-formed "
+                f"superseded_by_evaluation_id (found {successor!r})",
+            )
+        return findings
+
+    if kind is None:
+        if isinstance(schema, int) and schema >= AUTONOMY_AUDIT_SCHEMA_VERSION:
+            report(
+                "missing_completion_kind",
+                f"schema-v{schema} record has no result.completion_kind",
+            )
+    elif kind not in PINNED_COMPLETION_KINDS:
+        mapped = LEGACY_COMPLETION_KIND_MAP.get(str(kind))
+        hint = (
+            f"; canonical mapping: {mapped}" if mapped else "; no canonical mapping"
+        )
+        report(
+            "off_enum_completion_kind",
+            f"completion_kind {kind!r} is off-enum{hint} — close via "
+            "supersession, never by rewriting history",
+        )
+
+    if state not in VALID_FINAL_STATES:
+        mapped_state = LEGACY_FINAL_STATE_MAP.get(str(state))
+        hint = (
+            f"; canonical mapping: {mapped_state}"
+            if mapped_state
+            else "; no canonical mapping"
+        )
+        report(
+            "off_enum_final_state",
+            f"final_state {state!r} is off-enum{hint}",
+        )
+
+    if kind in PINNED_COMPLETION_KINDS and decision in {"auto_accepted", "paused"}:
+        coherent = {
+            "auto_accepted": {"auto_accepted", "checkpoint_paused"},
+            "paused": {"admission_paused", "checkpoint_paused", "config_malformed"},
+        }[str(decision)]
+        if kind not in coherent:
+            report(
+                "decision_kind_incoherent",
+                f"decision {decision!r} cannot carry "
+                f"completion_kind {kind!r}",
+            )
+
+    completed_at = result.get("completed_at_utc")
+    if decision == "auto_accepted" and state == "done" and not completed_at:
+        # The pre-0.5.2 evaluator wrote auto-accepted admissions born `done`
+        # with no completion stamp; `done` is now only ever the finalizer's
+        # stamped write, so this shape is a legacy receipt that was never
+        # finalized — flagged, never rewritten, still open to one finalize.
+        report(
+            "legacy_born_done_unfinalized",
+            "auto-accepted record born done with no "
+            "completed_at_utc — legacy admission shape, never finalized",
+        )
+    clock_endpoint = completed_at or (
+        checkpoint.get("completed_at_utc") if "clock_adjustments" in result else None
+    )
+    try:
+        _adjustment_intervals(record, result.get("work_started_at_utc"), clock_endpoint)
+    except ValueError as exc:
+        report("invalid_clock_adjustments", str(exc))
+    try:
+        _pause_intervals(record, result.get("work_started_at_utc"), clock_endpoint)
+    except ValueError as exc:
+        report("invalid_pause_intervals", str(exc))
+    stored_reauth = checkpoint.get("reauthorization")
+    stored_reauth = stored_reauth if isinstance(stored_reauth, dict) else {}
+    if (
+        checkpoint.get("breached") is True
+        and stored_reauth.get("disposition") == "resumed"
+        and _clear_precedes_pause(checkpoint)
+        and _effective_clear(result) is None
+    ):
+        # The stuck shape: the only recorded answer claims a clear earlier
+        # than the pause it names, and nothing else answered that pause.
+        report(
+            "checkpoint_clear_precedes_pause",
+            "threshold_checkpoint.reauthorization clears the pause at "
+            f"{stored_reauth.get('cleared_paused_at_utc') or stored_reauth.get('decided_at_utc')} "
+            f"before it was stamped at {checkpoint.get('paused_at_utc')} — the "
+            "clear is void and the pause reads as unanswered; re-run --checkpoint "
+            "with the scoped answer (recorded at the pause stamp) or a fresh "
+            "answer to repair it",
+        )
+    if state == "cancelled":
+        for detail in _cancellation_errors(record):
+            report("invalid_cancellation", detail)
+    elif any(key in result for key in ("cancelled_by", "cancelled_at_utc", "deliverables_landed", "reason")):
+        report(
+            "invalid_cancellation", "cancellation evidence requires final_state cancelled",
+        )
+    finalizer = result.get("finalizer")
+    canonical_writer = finalizer == FINALIZER_PROVENANCE
+    missing_detail = (
+        " despite claiming the canonical finalizer"
+        if canonical_writer
+        else " (legacy receipt; flag without rewriting history)"
+    )
+    if finalizer is not None and not canonical_writer:
+        report(
+            "invalid_finalizer_provenance",
+            f"result.finalizer {finalizer!r} is not the pinned "
+            "canonical writer marker",
+        )
+    if state in TERMINAL_FINAL_STATES:
+        if state != "cancelled" and checkpoint.get("action") == "paused_for_reauthorization":
+            report(
+                "paused_terminal_checkpoint_action",
+                f"final_state {state!r} with threshold_checkpoint."
+                "action still paused_for_reauthorization — reconcile at "
+                "finalization",
+            )
+        if state == "done" and completed_at:
+            if decision == "paused" and not _human_outcome_recorded(record):
+                report(
+                    "terminal_paused_without_outcome",
+                    "paused admission finalized done without a "
+                    "recorded human outcome",
+                )
+            if kind == "checkpoint_paused" and not _checkpoint_resolved(record):
+                report(
+                    "terminal_paused_without_outcome",
+                    "checkpoint-paused record finalized done "
+                    "without a resumed re-authorization or post-pause "
+                    "human outcome",
+                )
+            # In-flight work is `pending`, so a completed record without
+            # numeric actuals never recorded them. The canonical finalizer
+            # refuses that shape at write time; its marker on such a record
+            # is an integrity error, an unmarked one is a legacy receipt.
+            for key in CANONICAL_NUMERIC_AXES:
+                value = result.get(key)
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    report(
+                        "canonical_writer_missing_actuals"
+                        if canonical_writer
+                        else "terminal_missing_actuals",
+                        f"completed record has no usable result.{key}{missing_detail}",
+                    )
+    elif state in LIVE_FINAL_STATES and completed_at:
+        report(
+            "paused_terminal_completed",
+            f"final_state {state!r} but result.completed_at_utc is "
+            "set — the run ended without a terminal state",
+        )
+
+    started_at = result.get("work_started_at_utc")
+    if started_at is None and completed_at is not None and state in {"done", "error"}:
+        code = (
+            "canonical_writer_missing_work_started_at"
+            if canonical_writer
+            else "terminal_missing_work_started_at"
+        )
+        report(
+            code,
+            f"completed record has no result.work_started_at_utc{missing_detail}",
+        )
+    elif (
+        started_at is None
+        and canonical_writer
+        and checkpoint.get("evaluated") is True
+    ):
+        report(
+            "canonical_writer_missing_work_started_at",
+            "checkpoint written by the canonical finalizer has no "
+            "result.work_started_at_utc",
+        )
+    if started_at is not None:
+        started = _parse_utc(started_at)
+        admission = _parse_utc(record.get("created_at_utc"))
+        if started is None:
+            report(
+                "actual_minutes_inconsistent",
+                f"result.work_started_at_utc {started_at!r} is "
+                "not a YYYY-MM-DDTHH:MM:SSZ timestamp",
+            )
+        else:
+            if admission is not None and started < admission:
+                report(
+                    "work_started_before_admission",
+                    f"result.work_started_at_utc {started_at!r} "
+                    f"precedes admission at {record.get('created_at_utc')!r}",
+                )
+            actual_minutes = result.get("actual_minutes")
+            if (
+                clock_endpoint is not None
+                and isinstance(actual_minutes, int)
+                and not isinstance(actual_minutes, bool)
+            ):
+                try:
+                    derived_minutes = _active_minutes(
+                        record, started_at, clock_endpoint
+                    )
+                except ValueError as exc:
+                    report(
+                        "actual_minutes_inconsistent",
+                        "cannot validate result.actual_minutes "
+                        f"against its work clock — {exc}",
+                    )
+                else:
+                    if abs(actual_minutes - derived_minutes) > 1:
+                        report(
+                            "actual_minutes_inconsistent",
+                            f"result.actual_minutes {actual_minutes} "
+                            f"differs from the work clock ({derived_minutes}) "
+                            "by more than one minute",
+                        )
+
+    _check_checkpoint_axes(checkpoint, report)
 
     reasons = record.get("reason_codes")
     policy_accepted = isinstance(reasons, list) and "private_review_accepted" in reasons
     if record.get("scope_envelope_source") == "private_review" or policy_accepted:
         if not valid_private_review(record) or policy_accepted != (decision == "auto_accepted"):
-            findings.append(_finding(
+            report(
                 "decision_kind_incoherent",
-                f"{source}: private review lacks a valid PR binding or exceeds its scope",
-            ))
+                "private review lacks a valid PR binding or exceeds its scope",
+            )
 
-    continuation = record.get("continuation_grant")
+    grant = _grant_result(record)
     if record.get("scope_envelope_source") == "continuation_grant" or (
-        decision == "auto_accepted" and isinstance(continuation, dict)
-        and continuation.get("decision") == "accepted"
+        decision == "auto_accepted" and grant.get("decision") == "accepted"
     ):
-        scope = continuation.get("scope") if isinstance(continuation, dict) else None
-        normalized, error = normalize_continuation_scope(scope)
-        envelope = record.get("scope_envelope")
-        invalid = (
-            error or not isinstance(envelope, dict)
-            or not isinstance(continuation, dict)
-            or continuation.get("decision") != "accepted"
-            or record.get("message_type") not in (normalized or {}).get("allowed_types", [])
-        )
-        if not invalid:
-            for field, cap in (("estimated_minutes", "max_actual_minutes"),
-                               ("expected_files_touched", "max_actual_files_touched")):
-                value = envelope.get(field)
-                invalid = invalid or not isinstance(value, int) or isinstance(value, bool)
-                if isinstance(value, int):
-                    invalid = invalid or value < 0 or value > normalized[cap]
-            for field in CONTINUATION_SIDE_EFFECT_FIELDS:
-                value = envelope.get(field, False)
-                invalid = invalid or not isinstance(value, bool) or (value and not normalized[field])
-            for field in LEGACY_PROFILE_BOOL_FIELDS:
-                value = envelope.get(field)
-                invalid = invalid or not isinstance(value, bool)
-                if field != "external_side_effects":
-                    invalid = invalid or value is True
-        if invalid:
-            findings.append(_finding(
+        if not _valid_continuation(record, grant):
+            report(
                 "decision_kind_incoherent",
-                f"{source}: generic continuation lacks a valid accepted scope/envelope "
+                "generic continuation lacks a valid accepted scope/envelope "
                 "or its envelope exceeds the grant",
-            ))
+            )
+
     outcome = result.get("human_outcome")
     if isinstance(outcome, dict) and outcome.get("recorded") is True:
         problems: List[str] = []
@@ -1319,11 +1306,10 @@ def validate_audit_record(
             if scope_error:
                 problems.append(f"grant.granted_scope invalid: {scope_error}")
         if problems:
-            findings.append(_finding(
+            report(
                 "invalid_human_outcome",
-                f"{source}: recorded human_outcome invalid — "
-                + "; ".join(problems),
-            ))
+                "recorded human_outcome invalid — " + "; ".join(problems),
+            )
         # Damage signature of a checkpoint clear recorded over the admission
         # outcome: the only surviving human decision on an admission-paused
         # record answers a checkpoint pause. Advisory, not error — records
@@ -1333,13 +1319,13 @@ def validate_audit_record(
         if decision == "paused" and "threshold_checkpoint_breached" in (
             outcome.get("pause_reason_codes") or []
         ):
-            findings.append(_finding(
+            report(
                 "admission_outcome_replaced_by_checkpoint_clear",
-                f"{source}: the recorded human outcome answers a checkpoint "
+                "the recorded human outcome answers a checkpoint "
                 "pause while the admission pause has no surviving outcome — "
                 "the admission decision was overwritten by a checkpoint "
                 "clear",
-            ))
+            )
 
     return findings
 
@@ -1451,6 +1437,30 @@ def sweep_audit_dir(audit_dir: Path) -> Dict[str, Any]:
     }
 
 
+def _resolved_scope(
+    record: Dict[str, Any], checkpoint: Dict[str, Any],
+) -> Tuple[set[str], Dict[str, Any], Dict[str, Any]]:
+    """Return covered effects, the governing budget and previously realized effects."""
+    envelope = record.get("scope_envelope")
+    grant = _grant_result(record)
+    grant_scope = grant.get("scope") if grant.get("decision") == "accepted" else None
+    grant_scope = grant_scope if isinstance(grant_scope, dict) else {}
+    reauth = _governing_checkpoint_answer(checkpoint) or {}
+    reauth_scope = reauth.get("scope")
+    reauth_scope = reauth_scope if isinstance(reauth_scope, dict) else {}
+    paused_effects = checkpoint.get("side_effects_actual")
+    paused_effects = paused_effects if isinstance(paused_effects, dict) else {}
+
+    covered = {
+        key for key in CONTINUATION_SIDE_EFFECT_FIELDS
+        if envelope_covers_effect(envelope, key)
+        or grant_scope.get(key) is True
+        or reauth_scope.get(key) is True
+        or paused_effects.get(key) is True
+    }
+    return covered, reauth_scope, paused_effects
+
+
 def _refuse_uncovered_grant_only_effects(
     record: Dict[str, Any], actuals: Dict[str, Any]
 ) -> None:
@@ -1471,25 +1481,8 @@ def _refuse_uncovered_grant_only_effects(
     ]
     if not realized:
         return
-    envelope = record.get("scope_envelope")
-    envelope = envelope if isinstance(envelope, dict) else {}
-    grant = _grant_result(record)
-    grant_scope = grant.get("scope") if grant.get("decision") == "accepted" else None
-    grant_scope = grant_scope if isinstance(grant_scope, dict) else {}
-    checkpoint = _checkpoint_block(record)
-    reauth = _governing_checkpoint_answer(checkpoint) or {}
-    reauth_scope = reauth.get("scope")
-    reauth_scope = reauth_scope if isinstance(reauth_scope, dict) else {}
-    paused_effects = checkpoint.get("side_effects_actual")
-    paused_effects = paused_effects if isinstance(paused_effects, dict) else {}
-    uncovered = [
-        key
-        for key in realized
-        if not envelope_covers_effect(envelope, key)
-        and grant_scope.get(key) is not True
-        and reauth_scope.get(key) is not True
-        and paused_effects.get(key) is not True
-    ]
+    covered, _, _ = _resolved_scope(record, _checkpoint_block(record))
+    uncovered = [key for key in realized if key not in covered]
     if uncovered:
         raise ValueError(
             f"--realized {', '.join(uncovered)}: a grant-only effect this "
@@ -1629,17 +1622,7 @@ def _live_siblings(
 
 
 def _predecessor_evaluation_id(record: Dict[str, Any]) -> str:
-    """The id a successor must reference — on-disk value or the same
-    deterministic identity ``_ensure_evaluation_id`` would stamp."""
-    return str(
-        record.get("evaluation_id")
-        or evaluation_identity(
-            str(record.get("receiver") or ""),
-            str(record.get("message_id") or ""),
-            str(record.get("message_sha256") or ""),
-            str(record.get("created_at_utc") or ""),
-        )
-    )
+    return _prior_evaluation_id(record)
 
 
 def _successor_link_error(
@@ -1718,17 +1701,6 @@ def _resolve_successor(
                 "before superseding onto it"
             )
     return _successor_link_error(record, holders, successor_id)
-
-
-def _ensure_evaluation_id(record: Dict[str, Any]) -> None:
-    if record.get("evaluation_id"):
-        return
-    record["evaluation_id"] = evaluation_identity(
-        str(record.get("receiver") or ""),
-        str(record.get("message_id") or ""),
-        str(record.get("message_sha256") or ""),
-        str(record.get("created_at_utc") or ""),
-    )
 
 
 def _grant_result(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -1908,28 +1880,12 @@ def _reconcile_resolved_checkpoint(
     """
     result = updated.setdefault("result", {})
     checkpoint = result.setdefault("threshold_checkpoint", {})
-    envelope = updated.get("scope_envelope")
-    envelope = envelope if isinstance(envelope, dict) else {}
-    grant = _grant_result(updated)
-    grant_scope = grant.get("scope") if grant.get("decision") == "accepted" else None
-    grant_scope = grant_scope if isinstance(grant_scope, dict) else {}
-    reauth = _governing_checkpoint_answer(checkpoint) or {}
-    reauth_scope = reauth.get("scope")
-    reauth_scope = reauth_scope if isinstance(reauth_scope, dict) else {}
-    paused_effects = checkpoint.get("side_effects_actual")
-    paused_effects = paused_effects if isinstance(paused_effects, dict) else {}
-
+    covered, reauth_scope, paused_effects = _resolved_scope(updated, checkpoint)
     closed = _is_closed(updated)
     final_effects = _actual_side_effects(actuals)
     raw_effects = actuals.get("side_effects_actual") or {}
     uncovered = sorted(
-        key
-        for key, realized in final_effects.items()
-        if realized
-        and not envelope_covers_effect(envelope, key)
-        and grant_scope.get(key) is not True
-        and reauth_scope.get(key) is not True
-        and paused_effects.get(key) is not True
+        key for key, realized in final_effects.items() if realized and key not in covered
     )
     if uncovered:
         fields = ", ".join(f"side_effects_actual.{key}" for key in uncovered)
@@ -2255,7 +2211,8 @@ def finalize_audit_record(
         result_block["artifacts"] = [str(item) for item in artifacts]
     else:
         result_block.setdefault("artifacts", [])
-    _ensure_evaluation_id(updated)
+    if not updated.get("evaluation_id"):
+        updated["evaluation_id"] = _predecessor_evaluation_id(updated)
     if superseded_by is not None:
         updated["superseded_by_evaluation_id"] = superseded_by
 

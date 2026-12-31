@@ -87,7 +87,8 @@ re-pin sweep and then `oacp doctor --project <name>`. Every receiver must pin
 every peer identity in the project catalog (a receiver's own catalog identity
 is exempt), and every active receiver pin must refer to an identity recorded
 in the catalog. Revoked pins remain as audit history and are excluded from the
-pin-to-catalog completeness direction. Re-import the applicable public stub
+pin-to-catalog completeness direction. A key that any receiver revoked is not
+a gap at a receiver without it. Re-import the applicable public stub
 for each missing relationship:
 
 ```bash
@@ -332,7 +333,9 @@ can never authenticate a message.
   re-sign a signed or enrolled trust root with the receiver's own key. If the
   signing key is unavailable, the mutation is refused before anything is
   written — a writer never strips an enrolled file's signature as a side
-  effect. A fleet-wide revoke signs and verifies every new file before it
+  effect. An enrolled trust root that is missing does not count as an empty
+  one, because its revocations are missing too: both commands refuse until
+  the file is back. A fleet-wide revoke signs and verifies every new file before it
   writes the first, so a file that cannot be signed leaves zero pins
   changed. The writes themselves are one per receiver: if one fails, the
   error names who was reached and who was not, and running it again

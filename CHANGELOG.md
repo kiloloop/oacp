@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-31
+
+One-step setup of signed messages, a watcher that prints a message as it lands, and a security fix for `oacp trust import`.
+
+### Added
+
+- `oacp watch --follow` prints a line as soon as a message lands ([noticing messages](docs/protocol/inbox_outbox.md#polling-convention)).
+- `oacp init --sign` and `oacp trust bootstrap` give a project's local agents keys and mutual pins ([signing](docs/protocol/message_signing.md)).
+- `oacp init --repo` links the repo to its project ([workspace](docs/guides/workspace-initialization.md)).
+- `oacp doctor` names an agent whose unsigned messages another agent holds ([trust root](docs/guides/doctor.md#6-trust-root)).
+
+### Changed
+
+- `oacp watch --drop-unused-state` keeps a cursor used in the last minute ([watching](QUICKSTART.md#6-check-the-inbox)).
+- `oacp doctor` no longer asks to pin a key that a receiver revoked ([signing](docs/protocol/message_signing.md)).
+
+### Fixed
+
+- **Security:** `oacp trust import` refuses when the signed trust file is gone, so a revoked key stays revoked ([signing](docs/protocol/message_signing.md#policy-file-signing)).
+- `oacp trust revoke --all-receivers` no longer skips a receiver whose signed trust file is missing ([signing](docs/protocol/message_signing.md#policy-file-signing)).
+- `oacp doctor` names a signed trust file or `config.yaml` that is missing ([doctor](docs/guides/doctor.md)).
+
 ## [0.5.5] - 2026-12-29
 
 Fixes for untrusted message text, policy signatures and repeated admission, an envelope hook that judges file tools only, and opt-in private reviews.
@@ -1064,6 +1086,7 @@ The central debrief store is the headline change: every agent's full end-of-sess
 - Checkout step in github-release workflow job (#19)
 - Pre-release audit fixes: SHA-pinned actions, dangling doc refs (#15, #16)
 
+[0.5.6]: https://github.com/kiloloop/oacp/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/kiloloop/oacp/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/kiloloop/oacp/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/kiloloop/oacp/compare/v0.5.2...v0.5.3

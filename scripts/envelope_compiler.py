@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from _oacp_constants import ALL_RUNTIMES, SPEC_VERSION, locked_audit, utc_now_iso
+from _oacp_constants import ALL_RUNTIMES, SPEC_VERSION, atomic_replace_yaml, locked_audit, utc_now_iso
 from _oacp_lock import exclusive_lock
 from _oacp_yaml import bounded
 from autonomy_gate import (
@@ -755,6 +755,28 @@ def _resolve_admission_audit_path(
     return resolved
 
 
+def _read_bound_audit(
+    audit_path: Path, *, message_id: str, receiver: str, message_sha256: str,
+) -> Optional[Dict[str, Any]]:
+    """Read the matching admission snapshot while the caller holds locked_audit."""
+    import yaml  # type: ignore
+
+    try:
+        audit = yaml.safe_load(audit_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if (
+        isinstance(audit, dict)
+        and audit.get("schema_version")
+        and audit.get("message_id") == message_id
+        and audit.get("receiver") == receiver
+        and audit.get("message_sha256") == message_sha256
+        and isinstance(audit.get("result"), dict)
+    ):
+        return audit
+    return None
+
+
 def _stamp_none_by_rule_approved(
     audit_path: Path,
     *,
@@ -775,68 +797,27 @@ def _stamp_none_by_rule_approved(
     ``envelope_enforcement`` stays ``none`` and the named reason is what
     makes the mode a recorded rule rather than a silent absence.
     """
-    import yaml  # type: ignore
-
     audit_path = Path(audit_path)
     with locked_audit(audit_path):
-        try:
-            audit = yaml.safe_load(audit_path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            return False
-        if not isinstance(audit, dict):
-            return False
-        result = audit.get("result")
-        outcome = (
-            result.get("human_outcome") if isinstance(result, dict) else None
+        audit = _read_bound_audit(
+            audit_path, message_id=message_id, receiver=receiver, message_sha256=message_sha256,
         )
-        eligible = (
-            bool(audit.get("schema_version"))
-            and audit.get("message_id") == message_id
-            and audit.get("receiver") == receiver
-            and audit.get("message_sha256") == message_sha256
-            and audit.get("decision") == "paused"
-            and isinstance(result, dict)
+        if audit is None:
+            return False
+        result = audit["result"]
+        outcome = result.get("human_outcome")
+        if not (
+            audit.get("decision") == "paused"
             and result.get("completion_kind") == "admission_paused"
             and isinstance(outcome, dict)
             and outcome.get("recorded") is True
             and outcome.get("decision") in ("approved", "modified")
-        )
-        if not eligible:
+        ):
             return False
         result["envelope_enforcement"] = "none"
-        result["envelope_enforcement_reason"] = (
-            ENFORCEMENT_REASON_PUBLIC_APPROVED
-        )
-        _replace_audit(audit_path, audit)
+        result["envelope_enforcement_reason"] = ENFORCEMENT_REASON_PUBLIC_APPROVED
+        atomic_replace_yaml(audit_path, audit, suffix=".ee.tmp")
     return True
-
-
-def _replace_audit(audit_path: Path, audit: Dict[str, Any]) -> None:
-    """Atomically rewrite an audit record; callers hold ``locked_audit``."""
-    import yaml  # type: ignore
-
-    content = yaml.safe_dump(audit, sort_keys=False, allow_unicode=True)
-    mode = audit_path.stat().st_mode
-    temp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(audit_path.parent),
-            prefix=f".{audit_path.name}.",
-            suffix=".ee.tmp",
-            delete=False,
-        ) as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-            temp_path = Path(handle.name)
-        os.chmod(temp_path, mode)
-        os.replace(temp_path, audit_path)
-        temp_path = None
-    finally:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink()
 
 
 def _stamp_adapter_enforcement(
@@ -858,33 +839,21 @@ def _stamp_adapter_enforcement(
     reason naming the state otherwise. Returns False, touching nothing,
     when the record does not bind.
     """
-    import yaml  # type: ignore
-
     audit_path = Path(audit_path)
     with locked_audit(audit_path):
-        try:
-            audit = yaml.safe_load(audit_path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            return False
-        if not isinstance(audit, dict):
-            return False
-        result = audit.get("result")
-        eligible = (
-            bool(audit.get("schema_version"))
-            and audit.get("message_id") == message_id
-            and audit.get("receiver") == receiver
-            and audit.get("message_sha256") == message_sha256
-            and isinstance(result, dict)
+        audit = _read_bound_audit(
+            audit_path, message_id=message_id, receiver=receiver, message_sha256=message_sha256,
         )
-        if not eligible:
+        if audit is None:
             return False
+        result = audit["result"]
         result["envelope_enforcement"] = adapter.enforcement
         reason = adapter.enforcement_reason
         if reason is None:
             result.pop("envelope_enforcement_reason", None)
         else:
             result["envelope_enforcement_reason"] = reason
-        _replace_audit(audit_path, audit)
+        atomic_replace_yaml(audit_path, audit, suffix=".ee.tmp")
     return True
 
 
